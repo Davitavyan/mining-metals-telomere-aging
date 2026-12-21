@@ -1,0 +1,16 @@
+"Characteristic","MRR","NMR","p"
+"Participants, n","50","50",NA
+"Recruitment localities, n per locality","11 / 14 / 25","50",NA
+"Age, years, mean (SD)","35.7 (3.7)","33.9 (3.7)",0.0196999122644228
+"Women, n (%)","32 (64)","28 (56)",0.540567139625913
+"BMI, kg/m2, mean (SD)","26.4 (5.2)","24.6 (4.3)",0.078170270599369
+"Smokers, n (%)","14 (28)","14 (28)",1
+"Residence time, years, mean (SD)","30.5 (9.4)","27.6 (10.0)",0.111459205686013
+"Metal panel, all 19 elements, n","41","35",NA
+"Metal panel, any element, n","43","39",NA
+"qPCR telomere length, n","40","40",NA
+"Q-FISH telomere length, n","16","16",NA
+"Comet assay, n","36","33",NA
+"RNA-seq, predicted RNA age, n","30","34",NA
+"RNA-seq, PSF scores, n","32","34",NA
+"Targeted bisulfite sequencing, n","43","43",NA

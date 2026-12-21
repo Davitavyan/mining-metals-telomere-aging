@@ -1,0 +1,66 @@
+# ---------------------------------------------------------------------------
+#  No participant data in this repository.
+#
+#  What stays out: the input files (data/), the participant-level tables the
+#  analysis writes (results/processed/) and the input file of the cluster job
+#  (server/metal_mixture_input.csv), which is one row per participant.
+#
+#  What is kept: the figures, the supplementary tables and the cluster output
+#  of the mixture models, which are summary results and are published with the
+#  paper. See DATA_AVAILABILITY.md.
+# ---------------------------------------------------------------------------
+
+# input data
+data/*
+!data/README.md
+
+# participant-level tables written by the analysis
+results/processed/
+
+# input file of the cluster job: one row per participant
+server/metal_mixture_input.csv
+
+# model objects and cluster logs: large, and not needed to redraw anything
+*.rds
+*.RData
+*.rda
+server/results/
+slurm-*.out
+metal_mix*.log
+
+# sequencing data and methylation calls, wherever they are put
+*.bedGraph
+*.methylKit
+*.bam
+*.bai
+*.fastq
+*.fastq.gz
+*.fq.gz
+*.sam
+*.vcf
+*.vcf.gz
+
+# knitted output
+Analysis.html
+Analysis_files/
+Analysis_cache/
+*_cache/
+
+# R session leftovers
+.Rhistory
+.Rapp.history
+.RData
+.Rproj.user/
+*.Rproj
+.Renviron
+.Rprofile
+renv/library/
+renv/staging/
+
+# editors and operating systems
+.DS_Store
+Thumbs.db
+desktop.ini
+*~
+.vscode/
+.idea/

@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+title: >-
+  Analysis code for "Mining region residents showed a coherent pattern of
+  molecular aging in blood with methylation changes in RAD52 gene and distinct
+  metal profiles"
+message: >-
+  If you use this code, please cite both the paper and this repository.
+type: software
+authors:
+  - given-names: Suren
+    family-names: Davitavyan
+    affiliation: >-
+      Bioinformatics Group, Institute of Molecular Biology,
+      National Academy of Sciences of the Republic of Armenia
+license: MIT
+version: 1.0.0
+date-released: "2026-12-21"
+repository-code: "https://github.com/ORGANISATION/REPOSITORY"
+keywords:
+  - environmental epidemiology
+  - metal mixtures
+  - telomere length
+  - DNA methylation
+  - molecular aging
+  - reproducible research
+references:
+  - type: generic
+    title: >-
+      Targeted bisulfite sequencing, RNA sequencing and biomarker data of the
+      Kapan mining-region cohort
+    notes: "dbGaP controlled access; see DATA_AVAILABILITY.md"

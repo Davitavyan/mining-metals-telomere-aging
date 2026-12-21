@@ -1,0 +1,1690 @@
+---
+title: "Metal exposure, telomere biology and genome maintenance in mining-region residents"
+subtitle: "Analysis pipeline: every figure and table of the manuscript"
+author: "Suren Davitavyan"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+This document is the complete analysis of the manuscript *"Mining region residents
+showed a coherent pattern of molecular aging in blood with methylation changes in
+RAD52 gene and distinct metal profiles"*. Knitting it reproduces every figure and
+every supplementary table, written to `results/figures/` and `results/tables/`
+under the names they carry in the paper.
+
+**Where each figure and table is made**
+
+| Paper | Chunk | Output |
+| --- | --- | --- |
+| Figure 1 | `figure-1` | `Figure1_biomarker_models.pdf` |
+| Figure 2A, 2B | `figure-2`, `figure-2b` | `Figure2A_context_*.pdf`, `Figure2B_volcano.pdf` |
+| Figure 3 | `figure-3` | `Figure3_mixtures_combined.pdf` |
+| Figure S1 | `figure-s1a`, `figure-s1b`, `figure-s1c` | `FigureS1A/B/C_*.pdf` |
+| Figure S4 | `figure-s4` | `FigureS4_psf_nodes.pdf` |
+| Figures S6, S7 | `figure-s6-s7` | `FigureS6_*.pdf`, `FigureS7_*.pdf` |
+| Table S1 | `table-s1` | `TableS1_participants.csv` |
+| Table S3 | `figure-1` | `TableS3_biomarker_models.csv` |
+| Tables S4, S9 | `tables-s4-s9` | `TableS4_*.csv`, `TableS9_*.csv` |
+| Table S5 | `table-s5` | `TableS5_bisulfite_conversion_efficiency.csv` |
+| Table S6 | `figure-2` | `TableS6_differential_methylation_CpGs.csv` |
+| Table S7 | `methylation-regions` | `TableS7_region_differential_methylation.csv` |
+| Table S8 | `psf-models` | `TableS8_psf_node_models.csv` |
+| Tables S10-S12 | `mixture-results` | `TableS10/S11/S12_mixture_weights_*.csv` |
+
+Supplementary Figures S2 and S3 are micrographs, Supplementary Figure S5 is the
+pathway drawing of the `psf` package, and Supplementary Table S2 is the
+laboratory primer design: none of them is produced here.
+
+**Input data are not part of this repository.** They are individual-level human
+data, available through dbGaP as described in `DATA_AVAILABILITY.md`; the files
+the document expects in `data/` are listed in `docs/input_data_schema.md`. The
+results that the paper reports — figures, supplementary tables and the cluster
+output of the mixture models — are in `results/`, so the later sections can be
+re-run and checked without the participant-level data.
+
+**Three steps are written once and read back**, because they are slow or not
+deterministic: transcriptomic age, the CpG methylation call set, and the
+element-mixture models, which run on a cluster (`server/`). Their chunks are
+marked `eval = FALSE` and the files they wrote are read by everything
+downstream, so the figures and the tables always rest on the same numbers.
+
+# Setup
+
+All packages are loaded here; `env/install_packages.R` installs them. The seed
+is set once for the whole document: the bootstrap, the Markov chains and every
+other random step start from it.
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 150)
+
+library(ggplot2)
+library(readxl)
+
+## methylation calling and annotation
+library(methylKit)
+library(ChIPseeker)
+library(TxDb.Hsapiens.UCSC.hg38.knownGene)
+library(Gviz)
+library(EnhancedVolcano)
+
+## element mixtures
+library(gWQS)
+library(qgcomp)
+library(bkmr)
+library(caret)
+library(patchwork)
+
+## transcriptomic age
+library(RNAAgeCalc)
+
+set.seed(2016)
+```
+
+## Constants
+
+Covariates, the element panel, the focal CpGs and the labels used throughout.
+
+```{r constants}
+covars <- c("Age", "Smoking", "Gender", "BMI")
+
+## the 19 elements measured by ICP-MS; every element enters every mixture model
+metals <- c("Al", "As", "Be", "Ca", "Co", "Cu", "Fe", "I", "Li", "Mg",
+            "Mn", "Mo", "Ni", "Sb", "Se", "Ti", "Tl", "V", "Zn")
+
+## differentially methylated CpGs: FDR < 0.05 and |methylation difference| >= 5 pp
+dmc      <- c("chr11_9384833", "chr12_949953", "chr3_169764968")
+dmc_gene <- c(chr11_9384833 = "IPO7", chr12_949953 = "RAD52", chr3_169764968 = "TERC")
+
+## differentially methylated region: FDR < 0.05 and |methylation difference| >= 1 pp
+dmr <- "RAD52"
+
+## methylation targets: the three CpGs and the RAD52 region (reads pooled over the
+## region's CpGs; the RAD52_region outcome of the mixture models)
+meth_targets <- c(dmc, "RAD52_region")
+target_lab   <- c(chr11_9384833 = "chr11:9384833 (IPO7)", chr12_949953 = "chr12:949953 (RAD52)",
+                  chr3_169764968 = "chr3:169764968 (TERC)", RAD52_region = "RAD52 region")
+
+## pathway nodes with p < 0.05 (Supplementary Figure S4)
+psf_report <- c("ATRX", "ERCC4", "HNRNPA1", "HSP90AB1", "NAF1", "RAD52",
+                "RAN", "RPA3", "SMC5", "TENT4B", "ZCCHC7")
+
+## the eight outcomes of the mixture models, in figure order
+outcomes <- c(tel.corrected = "Telomere Length", chr11_9384833 = "chr11:9384833",
+              chr12_949953 = "chr12:949953", chr3_169764968 = "chr3:169764968",
+              RAD52_region = "RAD52 region", RAD52 = "RAD52",
+              comet_OliveMoment = "comet_OliveMoment", RNAAge = "RNAAge")
+
+## the three biomarkers of Figure 1
+bio_lab <- c(tel.corrected = "Telomere Length", comet_OliveMoment = "comet_OliveMoment",
+             predicted_RNAAge = "RNA Age")
+
+## region of residence: exposed = mining-region residents (MRR),
+##                      unexposed = non-mining-region residents (NMR)
+group_lab <- c(unexposed = "NMR", exposed = "MRR")
+col_fill  <- c(NMR = "#B4C7E7", MRR = "#F8CBAD")
+col_line  <- c(NMR = "#4472C4", MRR = "#C00000")
+col_hilo  <- c(High = "#E83FD2", Low = "black")
+```
+
+## Paths
+
+```{r paths}
+raw_dir  <- "data"                              # input files (not distributed)
+proc_dir <- "results/processed"                 # participant-level tables (not distributed)
+tab_dir  <- "results/tables"                    # supplementary tables
+fig_dir  <- "results/figures"                   # figures
+srv_dir  <- "server"                            # input file of the cluster job
+mix_dir  <- "results/mixtures/combined"         # cluster results, MRR + NMR combined
+grp_dir  <- c(exposed   = "results/mixtures/exposed_paper",    # cluster results, MRR
+              unexposed = "results/mixtures/unexposed_paper")  # cluster results, NMR
+
+for (p in c(proc_dir, tab_dir, fig_dir, srv_dir, mix_dir)) {
+  dir.create(p, recursive = TRUE, showWarnings = FALSE)
+}
+```
+
+# Data preprocessing
+
+Participant identifiers are harmonised by replacing the letter prefix with `S`
+(`ChV28` and `SV28` both become `S28`); sequencing identifiers key the
+methylation and RNA-seq tables and are mapped through `samapleIDs.csv`.
+
+Two participant sets are built and kept apart, because the figures use
+different ones: `coldata`, the participants with a sequencing identifier, which
+keys the methylation, RNA-seq and mixture analyses; and `coldata_full`, every
+recruited participant, which Figure 1, Figure S1 and Table S1 use. Only the
+elements are z-scored; age, BMI, telomere length, the Olive tail moment and
+Q-FISH keep their measured units, so that the published confidence intervals
+are reproduced.
+
+```{r preprocess}
+## --- demographics, recruitment site and participant identifiers -------------
+dem_metal <- read.csv(file.path(raw_dir, "Dem_metal.csv"))
+rownames(dem_metal) <- gsub("[A-Za-z]+", "S", dem_metal[, 1])
+dem_metal <- dem_metal[, 1:11]
+
+ids <- read.csv(file.path(raw_dir, "samapleIDs.csv"))
+rownames(ids) <- gsub("[A-Za-z]+", "S", ids[, 1])
+ids <- ids[, !grepl("_level$", colnames(ids))]      # superseded element columns
+
+## --- blood element concentrations (ICP-MS), one row per participant x element
+metal_long <- as.data.frame(read_excel(file.path(raw_dir, "Metal_data.xlsx"),
+                                       col_types = c("text", "text", "text", "numeric", "numeric")))
+metal_long$SAMPLE_ID <- sub("-\\d+$", "", metal_long$SAMPLE_ID)
+metal_raw <- as.data.frame(tapply(metal_long$ppm, metal_long[, c("SAMPLE_ID", "ELEMENT")], mean))
+rownames(metal_raw) <- gsub("[A-Za-z]+", "S", rownames(metal_raw))
+stopifnot(!anyDuplicated(rownames(metal_raw)),
+          setequal(metals, setdiff(colnames(metal_raw), "Hg")))   # panel = every element in the file
+
+coldata <- merge(ids, dem_metal, by = "row.names", all = TRUE)
+rownames(coldata) <- coldata$Row.names
+coldata <- coldata[, -1]
+
+## --- qPCR telomere length ---------------------------------------------------
+tel <- read.csv(file.path(raw_dir, "mt_tel_final.csv"))
+tel <- tel[!duplicated(tel$Name), ]
+rownames(tel) <- gsub("[A-Za-z]+", "S", tel$Name)
+
+## --- alkaline comet assay ---------------------------------------------------
+comet <- read.csv(file.path(raw_dir, "comet_final.csv"))
+comet <- comet[!(comet$ID %in% c("47", "48", "KC51", "AV45M")), ]
+rownames(comet) <- gsub("[A-Za-z]+", "S", comet$ID)
+
+## --- pathway signal flow scores (participants in columns in the source file) -
+psf_raw <- as.data.frame(t(read.csv(file.path(raw_dir, "tmm_psf_result_data.csv"),
+                                    header = FALSE, row.names = 1)))
+rownames(psf_raw) <- gsub("[A-Za-z]+", "S", gsub("^.*_", "", psf_raw$Name))
+psf_raw$Name <- NULL
+psf_raw <- type.convert(psf_raw, as.is = TRUE)
+colnames(psf_raw) <- paste0("PSF_", colnames(psf_raw))
+
+## --- RNA-seq counts (STAR, uniquely mapped reads) ---------------------------
+exp_raw <- t(read.csv(file.path(raw_dir, "star-collected-uni-reads.tsv"),
+                      row.names = 1, sep = "\t"))
+rownames(exp_raw) <- gsub("[A-Za-z]+", "S", gsub("^.*_", "", rownames(exp_raw)))
+colnames(exp_raw) <- paste0("EXP_", colnames(exp_raw))
+
+## --- Q-FISH telomere length -------------------------------------------------
+fish <- read.csv(file.path(raw_dir, "FISH_TelLength.csv"))
+rownames(fish) <- gsub("[A-Za-z]+", "S", fish$ID)
+
+for (tab in list(metal_raw, psf_raw, tel, comet, exp_raw, fish)) {
+  coldata <- merge(coldata, tab, by = "row.names", all = TRUE)
+  rownames(coldata) <- coldata$Row.names
+  coldata <- coldata[, !(colnames(coldata) %in% c("Row.names", "Name.x", "Name.y"))]
+}
+
+## withdrawn participants
+coldata <- coldata[!(rownames(coldata) %in% c("S44", "S33")), ]
+
+## Status arrives twice from the sample sheets
+colnames(coldata)[colnames(coldata) == "Status.x"] <- "Status"
+stopifnot("Status" %in% colnames(coldata))
+
+## participant ID -> sequencing ID (column X, falling back to Methylation.data)
+convertor <- coldata[, c("X", "Methylation.data")]
+convertor$X[convertor$X == ""] <- convertor$Methylation.data[convertor$X == ""]
+
+keep <- !is.na(convertor$X) & convertor$X != "" &
+        !is.na(coldata$Demographic..metal.and.telomere.length.data)
+coldata <- coldata[keep, ]
+rownames(coldata) <- gsub("-", "_", convertor[rownames(coldata), "X"])
+
+for (v in c(metals, "Age", "BMI", "tel.corrected",
+            "LTL.Average.a.u.", "comet_OliveMoment")) {
+  coldata[, v] <- as.numeric(coldata[, v])
+}
+metal_z <- as.data.frame(scale(coldata[, metals]))
+
+psf <- coldata[, grep("^PSF_", colnames(coldata))]
+colnames(psf) <- sub("^PSF_", "", colnames(psf))
+
+expr <- coldata[, grep("^EXP_", colnames(coldata))]
+colnames(expr) <- sub("^EXP_", "", colnames(expr))
+
+demo <- coldata[, c("Status", "Age", "Gender", "BMI", "Smoking",
+                    "tel.corrected", "LTL.Average.a.u.", "comet_OliveMoment")]
+
+## --- all recruited participants (Figure 1, Figure S1, Table S1) -------------
+## the comet table keeps two participants excluded above, so it is read again
+comet_full <- read.csv(file.path(raw_dir, "comet_final.csv"))
+comet_full <- comet_full[!(comet_full$ID %in% c("KC51", "AV45M")), ]
+rownames(comet_full) <- gsub("[A-Za-z]+", "S", comet_full$ID)
+
+coldata_full <- merge(ids, dem_metal, by = "row.names", all = TRUE)
+rownames(coldata_full) <- coldata_full$Row.names
+coldata_full <- coldata_full[, -1]
+
+for (tab in list(tel, comet_full, fish)) {
+  coldata_full <- merge(coldata_full, tab, by = "row.names", all = TRUE)
+  rownames(coldata_full) <- coldata_full$Row.names
+  coldata_full <- coldata_full[, !(colnames(coldata_full) %in% c("Row.names", "Name.x", "Name.y"))]
+}
+
+colnames(coldata_full)[colnames(coldata_full) == "Status.x"] <- "Status"
+coldata_full$Status <- factor(coldata_full$Status, levels = c("unexposed", "exposed"))
+
+for (v in c("Age", "BMI", "tel.corrected", "LTL.Average.a.u.", "comet_OliveMoment")) {
+  coldata_full[, v] <- as.numeric(coldata_full[, v])
+}
+
+convertor_full <- coldata_full[, c("X", "Methylation.data")]
+convertor_full$X[convertor_full$X == ""] <- convertor_full$Methylation.data[convertor_full$X == ""]
+seq_id_full <- gsub("-", "_", convertor_full$X)
+
+## PSF scores keyed by participant ID, participants with a complete profile:
+## the row set of the PSF models (Table S8, Figure S4)
+psf_full <- na.omit(psf_raw)
+colnames(psf_full) <- make.names(sub("^PSF_", "", colnames(psf_full)))
+
+## --- participant-level tables, for the steps that read them back ------------
+write.csv(psf,     file.path(proc_dir, "processed_psf_data.csv"))
+write.csv(expr,    file.path(proc_dir, "processed_exp_data.csv"))
+write.csv(metal_z, file.path(proc_dir, "processed_metal_zdata.csv"))
+write.csv(coldata[, metals], file.path(proc_dir, "processed_metal_data.csv"))  # measured units
+
+cat("participants with a sequencing ID:", nrow(coldata),
+    "| all recruited participants:", nrow(coldata_full),
+    "| PSF profiles:", nrow(psf_full), "\n")
+```
+
+## Transcriptomic age
+
+`RNAAgeCalc::predict_age()` does not return identical values on repeated runs,
+so the published ages were computed once with the chunk below and frozen in
+`data/Bage.csv`; everything downstream reads them from that file. The model is
+the blood signature, the full (`all`) gene set and the European-ancestry
+population model, with chronological age supplied for calibration, over the
+genes with at least five reads in at least five participants.
+
+```{r rna-age, eval=FALSE}
+exp_data <- read.csv(file.path(proc_dir, "processed_exp_data.csv"), row.names = 1)
+counts   <- exp_data[rowSums(exp_data >= 5) >= 5, ]
+
+chron_ages <- read.csv(file.path(raw_dir, "sample_ages.csv"))
+colnames(chron_ages) <- c("SampleID", "Age")
+chron_ages <- chron_ages[chron_ages$SampleID %in% rownames(counts), ]
+counts     <- counts[chron_ages$SampleID, ]
+rownames(chron_ages) <- seq_len(nrow(chron_ages))
+
+res <- predict_age(exprdata  = as.data.frame(t(counts)),
+                   tissue    = "blood",
+                   exprtype  = "counts",     # raw counts ("CPM" for normalised data)
+                   idtype    = "SYMBOL",
+                   stype     = "caucasian",
+                   signature = "all",
+                   chronage  = chron_ages)
+
+rownames(res) <- gsub("X", "", rownames(res))
+write.csv(data.frame(predicted_RNAAge = res[chron_ages$SampleID, "RNAAge"],
+                     row.names = chron_ages$SampleID),
+          file.path(raw_dir, "Bage.csv"))
+```
+
+The frozen values are merged onto both participant sets.
+
+```{r rna-age-merge}
+bage <- read.csv(file.path(raw_dir, "Bage.csv"), row.names = 1)
+demo_data <- merge(demo, bage["predicted_RNAAge"], by = "row.names", all.x = TRUE)
+rownames(demo_data) <- demo_data$Row.names
+demo_data <- demo_data[, -1]
+
+demo_full <- coldata_full[, c("Status", "Age", "Gender", "BMI", "Smoking",
+                              "tel.corrected", "LTL.Average.a.u.", "comet_OliveMoment")]
+demo_full$predicted_RNAAge <- demo_data[seq_id_full, "predicted_RNAAge"]
+demo_full$Status <- factor(demo_full$Status, levels = c("unexposed", "exposed"))
+
+write.csv(demo_data, file.path(proc_dir, "processed_demo_data.csv"))
+summary(demo_data[, c("Age", "predicted_RNAAge")])
+```
+
+# Targeted bisulfite methylation
+
+## CpG methylation calls
+
+Coverage filtering, normalisation and the covariate-adjusted overdispersion
+model are slow and are not repeated by the figure sections: this chunk was run
+once and the two files it writes are read back everywhere below, so the
+published figures and tables come from one call set. Sites are kept at a
+minimum coverage of 100 reads, the top 0.1 % of the coverage distribution is
+removed, coverage is median-normalised between participants, and the merged
+sites are destranded and restricted to CpGs covered in at least 20 participants
+per group.
+
+```{r methylation-cpg, eval=FALSE}
+files <- list.files(file.path(raw_dir, "methylkits"), full.names = TRUE)
+sid   <- gsub("-", "_", sub("_S1_L00[12]", "", basename(files)))
+sid   <- paste0(sapply(strsplit(sid, "_"), `[`, 1), "_", sapply(strsplit(sid, "_"), `[`, 2))
+
+## participants with complete covariate information
+usable <- sid %in% rownames(demo_data)[complete.cases(demo_data[, covars])]
+files  <- files[usable]
+sid    <- sid[usable]
+
+obj <- methRead(as.list(files), as.list(sid), assembly = "hg38", pipeline = "amp",
+                header = TRUE, sep = "\t", context = "CpG", resolution = "base",
+                treatment = ifelse(demo_data[sid, "Status"] == "exposed", 1, 0),
+                dbtype = NA, mincov = 100)
+
+## off-target positions: chr4, and chr11 beyond 78,232,764
+for (i in seq_along(obj)) {
+  if (any(obj[[i]]$chr != "chr4")) obj[[i]] <- obj[[i]][obj[[i]]$chr != "chr4", ]
+  dr <- obj[[i]][obj[[i]]$chr == "chr11", ]$start > 78232764
+  if (sum(dr) > 0) {
+    dropping <- rownames(obj[[i]][obj[[i]]$chr == "chr11", ][dr, ])
+    obj[[i]] <- obj[[i]][!(rownames(obj[[i]]) %in% dropping), ]
+  }
+}
+obj  <- filterByCoverage(obj, lo.count = 100, hi.perc = 99.9)
+obj  <- normalizeCoverage(obj, method = "median")
+meth <- methylKit::unite(obj, destrand = TRUE, min.per.group = 20L)
+
+pm <- percMethylation(meth)
+rownames(pm) <- paste0(meth$chr, "_", meth$start)
+write.csv(t(pm), file.path(proc_dir, "processed_meth_data.csv"))
+
+## logistic regression of methylated / unmethylated reads on region of residence,
+## McCullagh-Nelder overdispersion correction, chi-square test,
+## adjusted for age, sex, BMI and smoking
+my_diff <- calculateDiffMeth(meth, covariates = demo_data[meth@sample.ids, covars],
+                             overdispersion = "MN", test = "Chisq")
+
+## nearest transcript, UCSC hg38 known-gene model
+anno <- annotatePeak(as(my_diff, "GRanges"), level = "transcript", tssRegion = c(-10^6, 0),
+                     TxDb = TxDb.Hsapiens.UCSC.hg38.knownGene, annoDb = "org.Hs.eg.db")
+anno_df <- as.data.frame(anno)
+anno_df$site <- paste0(anno_df$seqnames, "_", anno_df$start)   # CpG identifier, chr12_949953
+stopifnot(setequal(anno_df$site, rownames(pm)))
+write.csv(anno_df, file.path(tab_dir, "methyl_annot_df.csv"), row.names = FALSE)
+```
+
+## Figure 2: differentially methylated CpGs {#figure-2-differentially-methylated-cpgs}
+
+A CpG is called differentially methylated at FDR < 0.05 and an absolute
+difference of at least 5 percentage points. **Figure 2A** draws the genomic
+context of each of them, the transcripts of the gene over a 10 kb window on
+either side with the methylation difference below, one PDF per gene;
+**Figure 2B** is the volcano plot over all 245 CpGs. **Supplementary Table S6**
+is every tested CpG with its annotation, ordered by q-value.
+
+```{r figure-2, fig.width=10, fig.height=5}
+annot <- read.csv(file.path(tab_dir, "methyl_annot_df.csv"))
+meth  <- read.csv(file.path(proc_dir, "processed_meth_data.csv"), row.names = 1)
+stopifnot(setequal(annot$site, colnames(meth)))
+
+discovery <- annot[annot$qvalue < 0.05 & abs(annot$meth.diff) >= 5, ]
+discovery <- discovery[order(discovery$qvalue), ]
+stopifnot(setequal(discovery$site, dmc))
+
+dmc_tab <- discovery[, c("site", "SYMBOL", "annotation", "distanceToTSS",
+                         "meth.diff", "pvalue", "qvalue")]
+dmc_tab$n <- colSums(!is.na(meth[, dmc_tab$site]))
+
+write.csv(annot[order(annot$qvalue), ],
+          file.path(tab_dir, "TableS6_differential_methylation_CpGs.csv"), row.names = FALSE)
+knitr::kable(dmc_tab, digits = 6, row.names = FALSE,
+             caption = paste(sum(annot$qvalue < 0.05), "CpGs with FDR < 0.05;",
+                             nrow(dmc_tab), "also reach 5 percentage points"))
+
+## --- Figure 2A: genomic context --------------------------------------------
+txdb   <- TxDb.Hsapiens.UCSC.hg38.knownGene::TxDb.Hsapiens.UCSC.hg38.knownGene
+window <- 10000
+
+for (i in seq_len(nrow(dmc_tab))) {
+  s    <- dmc_tab$site[i]
+  chr  <- sub("_.*", "", s)
+  pos  <- as.numeric(sub(".*_", "", s))
+  gene <- dmc_gene[[s]]
+
+  tracks <- list(
+    GenomeAxisTrack(),
+    GeneRegionTrack(txdb, chromosome = chr, start = pos - window, end = pos + window,
+                    name = paste(gene, "Transcripts"), showId = TRUE,
+                    transcriptAnnotation = "transcript", shape = "arrow",
+                    fill = "skyblue", background.title = "darkblue"),
+    DataTrack(data = dmc_tab$meth.diff[i], start = pos, end = pos, chromosome = chr,
+              genome = "hg38", name = "Meth Diff", type = "p", cex = 2, col = "red"))
+  main <- sprintf("Genomic Context of %s Methylation\n%s:%d   FDR=%.4g   meth.diff=%.3f",
+                  gene, chr, pos, dmc_tab$qvalue[i], dmc_tab$meth.diff[i])
+
+  pdf(file.path(fig_dir, paste0("Figure2A_context_", gene, ".pdf")), width = 10, height = 5)
+  plotTracks(tracks, from = pos - window, to = pos + window, main = main, cex.main = 1)
+  dev.off()
+  plotTracks(tracks, from = pos - window, to = pos + window, main = main, cex.main = 1)
+}
+```
+
+```{r figure-2b, fig.width=7, fig.height=7}
+vol_lab <- ifelse(annot$site %in% dmc,
+                  paste0(sub("_", ":", annot$site), " (", dmc_gene[annot$site], ")"), "")
+fig2b <- EnhancedVolcano(
+  annot, lab = vol_lab, selectLab = vol_lab[vol_lab != ""],
+  x = "meth.diff", y = "qvalue", pCutoff = 0.05, FCcutoff = 5,
+  xlab = "Meth Diff. (%)", ylab = "-Log10(FDR)",
+  title = "Differential Methylation Volcano Plot", subtitle = NULL,
+  caption = paste("total =", nrow(annot), "variables"),
+  pointSize = 3, labSize = 3.5, colAlpha = 0.6,
+  col = c("grey30", "forestgreen", "royalblue", "red2"),
+  legendLabels = c("NS", "Meth Diff", "FDR", "FDR & Meth Diff"),
+  legendPosition = "bottom", drawConnectors = TRUE, widthConnectors = 0.5,
+  colConnectors = "black", max.overlaps = Inf)
+ggsave(file.path(fig_dir, "Figure2B_volcano.pdf"), fig2b, width = 7, height = 7)
+fig2b
+```
+
+## Supplementary Table S7: differential methylation of the targeted regions {#supplementary-table-s7-differential-methylation-of-the-targeted-regions}
+
+The targeted regions are tested as units: within each participant the
+methylated and unmethylated reads of all of a region's CpGs are summed, so that
+each region contributes one pair of counts per participant, and the same
+covariate-adjusted, overdispersion-corrected model is used, with
+Benjamini-Hochberg correction across the regions. Reads are imported at a
+minimum coverage of 10 per CpG here, against 100 at CpG level, and are not
+coverage-normalised, so a region can contain more CpGs than the CpG-level
+table. Because a region averages over its CpGs, the cut-off is 1 percentage
+point rather than 5.
+
+The per-participant region methylation written at the end is the
+`RAD52_region` outcome of the mixture models.
+
+```{r methylation-regions}
+## --- amplicon design -> one genomic range per targeted region ---------------
+design <- read.csv(file.path(raw_dir, "coordinates.csv"), check.names = FALSE)
+design <- data.frame(gene   = sub("_\\d+$", "", design$Name),
+                     region = design[["CpG/region"]],
+                     chr    = paste0("chr", design$Chromosome),
+                     start  = design[["Genomic coordinates"]],
+                     end    = design[[6]])
+## genes with more than one targeted region keep the region number (TERT_1, TERT_3)
+multi <- tapply(design$region, design$gene, function(x) length(unique(x)) > 1)
+design$region_id <- ifelse(multi[design$gene], paste0(design$gene, "_", design$region), design$gene)
+
+amp_gr    <- GRanges(design$chr, IRanges(design$start, design$end), region = design$region_id)
+region_gr <- unlist(range(split(amp_gr, amp_gr$region)))
+region_gr$region <- names(region_gr)
+names(region_gr) <- NULL
+
+## --- read counts, >= 10 reads per CpG, not normalised -----------------------
+mk_files <- list.files(file.path(raw_dir, "methylkits"), pattern = "\\.methylKit$", full.names = TRUE)
+mk_sid   <- gsub("-", "_", sub("_S1_L00[12]", "", basename(mk_files)))
+mk_sid   <- paste0(sapply(strsplit(mk_sid, "_"), `[`, 1), "_", sapply(strsplit(mk_sid, "_"), `[`, 2))
+mk_ok    <- mk_sid %in% rownames(demo_data)[complete.cases(demo_data[, covars])]
+mk_files <- mk_files[mk_ok]
+mk_sid   <- mk_sid[mk_ok]
+
+mk_obj <- methRead(as.list(mk_files), as.list(mk_sid), assembly = "hg38", pipeline = "amp",
+                   header = TRUE, sep = "\t", context = "CpG", resolution = "base",
+                   treatment = ifelse(demo_data[mk_sid, "Status"] == "exposed", 1, 0),
+                   dbtype = NA, mincov = 10)
+## off-target positions, as at CpG level; a participant with nothing but chr4
+## calls keeps them, because an empty sample stops unite()
+for (i in seq_along(mk_obj)) {
+  mr <- mk_obj[[i]]
+  if (any(mr$chr != "chr4")) mr <- mr[mr$chr != "chr4", ]
+  mk_obj[[i]] <- mr[!(mr$chr == "chr11" & mr$start > 78232764), ]
+}
+mk_obj  <- filterByCoverage(mk_obj, lo.count = 10, hi.perc = 99.9)
+mk_meth <- methylKit::unite(mk_obj, destrand = TRUE, min.per.group = 20L)
+
+## --- regions tested as units ------------------------------------------------
+reg_counts <- regionCounts(mk_meth, regions = region_gr, cov.bases = 0)
+reg_dat    <- getData(reg_counts)
+mk_reg <- getData(calculateDiffMeth(reg_counts, covariates = demo_data[reg_counts@sample.ids, covars],
+                                    overdispersion = "MN", test = "Chisq", adjust = "BH"))
+mk_reg$region <- region_gr$region[match(paste(mk_reg$chr, mk_reg$start),
+                                        paste(as.character(seqnames(region_gr)), start(region_gr)))]
+mk_reg$n_cpg  <- countOverlaps(region_gr, as(mk_meth, "GRanges"))[match(mk_reg$region, region_gr$region)]
+
+## pooled methylation per group: methylated reads as a percentage of all reads
+nmr <- reg_counts@treatment == 0                           # reg_dat rows = mk_reg rows
+mk_reg$NMR <- 100 * rowSums(reg_dat[, reg_counts@numCs.index[nmr]], na.rm = TRUE) /
+                    rowSums(reg_dat[, reg_counts@coverage.index[nmr]], na.rm = TRUE)
+mk_reg$MRR <- 100 * rowSums(reg_dat[, reg_counts@numCs.index[!nmr]], na.rm = TRUE) /
+                    rowSums(reg_dat[, reg_counts@coverage.index[!nmr]], na.rm = TRUE)
+
+mk_reg$dmr <- mk_reg$qvalue < 0.05 & abs(mk_reg$meth.diff) >= 1
+mk_reg <- mk_reg[order(mk_reg$pvalue), c("region", "chr", "start", "end", "n_cpg",
+                                         "NMR", "MRR", "meth.diff", "pvalue", "qvalue", "dmr")]
+stopifnot(setequal(mk_reg$region[mk_reg$dmr], dmr))        # RAD52 -> outcome RAD52_region
+
+write.csv(mk_reg, file.path(tab_dir, "TableS7_region_differential_methylation.csv"),
+          row.names = FALSE)
+knitr::kable(mk_reg, digits = 4, row.names = FALSE,
+             caption = paste("methylKit, targeted regions, >= 10 reads per CpG;",
+                             "NMR and MRR are pooled % methylation"))
+
+## --- per-participant methylation of each region -----------------------------
+reg_pm <- 100 * as.matrix(reg_dat[, reg_counts@numCs.index]) /
+                as.matrix(reg_dat[, reg_counts@coverage.index])
+reg_pm[!is.finite(reg_pm)] <- NA                           # no reads in that region
+dimnames(reg_pm) <- list(region_gr$region[match(paste(reg_dat$chr, reg_dat$start),
+                                                paste(as.character(seqnames(region_gr)), start(region_gr)))],
+                         reg_counts@sample.ids)
+write.csv(t(reg_pm), file.path(proc_dir, "processed_region_meth_data.csv"))
+```
+
+## Supplementary Table S5: bisulfite conversion efficiency {#supplementary-table-s5-bisulfite-conversion-efficiency}
+
+Cytosines in CHG context are essentially unmethylated in blood cells, so the
+methylated reads called there measure non-conversion. For each library,
+positions covered by at least 100 reads are kept and the number of methylated
+reads per position is tabulated; a flat background is estimated as the median
+frequency within the interquartile range of that distribution and subtracted;
+what remains at the low end is summed, expressed as a percentage of all reads
+at the retained positions, and subtracted from 100.
+
+```{r table-s5}
+bg_dir    <- file.path(raw_dir, "bedgraphs")
+ncv_level <- 100                     # minimum coverage of a CHG position
+exclude_prefix <- c("3F-1", "3H")    # libraries not part of the study
+
+read_bedgraph_methyl <- function(f) {
+  df <- read.table(f, header = FALSE, sep = "\t", skip = 1,
+                   col.names = c("seq", "beg", "end", "ipct", "nme", "num"))
+  df$ncv <- df$nme + df$num
+  df
+}
+
+chg_files <- list.files(bg_dir, pattern = "_CHG\\.bedGraph$", full.names = TRUE)
+stopifnot("no *_CHG.bedGraph files found in data/bedgraphs" = length(chg_files) > 0)
+samples   <- sub("_CHG\\.bedGraph$", "", basename(chg_files))
+
+keep      <- !grepl(paste0("^(", paste(exclude_prefix, collapse = "|"), ")"), samples)
+chg_files <- chg_files[keep]
+samples   <- samples[keep]
+
+conv_eff <- do.call(rbind, lapply(seq_along(samples), function(i) {
+  d    <- read_bedgraph_methyl(chg_files[i])
+  d_hi <- d[d$ncv >= ncv_level, ]
+
+  raw_freq <- as.data.frame(table(d_hi$nme))
+  colnames(raw_freq) <- c("nme", "Freq")
+  raw_freq$nme <- as.numeric(as.character(raw_freq$nme))
+
+  freq <- data.frame(nme = 0:max(raw_freq$nme))
+  freq$Freq <- raw_freq$Freq[match(freq$nme, raw_freq$nme)]
+  freq$Freq[is.na(freq$Freq)] <- 0
+
+  q1 <- quantile(freq$nme, 0.25)
+  q3 <- quantile(freq$nme, 0.75)
+  n_bkg <- median(freq$Freq[freq$nme > q1 & freq$nme < q3])
+  if (is.na(n_bkg)) n_bkg <- 0
+  idx  <- seq_len(floor(q1))
+  n_me <- sum(pmax(freq$Freq[idx] - n_bkg, 0) * (idx - 1))
+
+  data.frame(Sample = samples[i], n_positions = nrow(d_hi),
+             non_conversion_pct = 100 * n_me / sum(d_hi$ncv))
+}))
+conv_eff$conv_eff_pct <- 100 - conv_eff$non_conversion_pct
+
+write.csv(conv_eff, file.path(tab_dir, "TableS5_bisulfite_conversion_efficiency.csv"),
+          row.names = FALSE)
+knitr::kable(conv_eff, digits = 4, row.names = FALSE)
+```
+
+# Participants and biomarkers
+
+## Supplementary Table S1: participants {#supplementary-table-s1-participants}
+
+All recruited participants. Continuous variables: mean (SD), two-sided Wilcoxon
+rank-sum test; categorical variables: n (%), Fisher's exact test. In the source
+table Gender is 1 = male and 2 = female, Smoking 0 = no and 1 = yes, and Site 1
+is the NMR locality with 2 to 4 the three MRR localities. The lower rows count
+the participants with each kind of data.
+
+The same chunk writes the element concentrations by group, which the Methods
+describe: median (interquartile range), Wilcoxon rank-sum test with
+Benjamini-Hochberg correction over the 19 elements, and the share of values at
+the detection limit.
+
+```{r table-s1}
+t1 <- dem_metal[dem_metal$Status %in% names(group_lab), ]
+t1$Group <- factor(group_lab[t1$Status], levels = c("MRR", "NMR"))
+for (v in c("Age", "BMI", "Residence_time", "Gender", "Smoking")) t1[, v] <- as.numeric(t1[, v])
+
+meth_ids <- rownames(read.csv(file.path(proc_dir, "processed_meth_data.csv"), row.names = 1))
+avail <- data.frame(
+  "Metal panel, all 19 elements"  = rownames(t1) %in% rownames(metal_raw)[complete.cases(metal_raw[, metals])],
+  "Metal panel, any element"      = rownames(t1) %in% rownames(metal_raw),
+  "qPCR telomere length"          = !is.na(coldata_full[rownames(t1), "tel.corrected"]),
+  "Q-FISH telomere length"        = !is.na(coldata_full[rownames(t1), "LTL.Average.a.u."]),
+  "Comet assay"                   = !is.na(coldata_full[rownames(t1), "comet_OliveMoment"]),
+  "RNA-seq, predicted RNA age"    = !is.na(demo_full[rownames(t1), "predicted_RNAAge"]),
+  "RNA-seq, PSF scores"           = rownames(t1) %in% rownames(psf_full),
+  "Targeted bisulfite sequencing" = seq_id_full[match(rownames(t1), rownames(coldata_full))] %in% meth_ids,
+  check.names = FALSE)
+
+cont <- c(Age = "Age, years", BMI = "BMI, kg/m2", Residence_time = "Residence time, years")
+tab_cont <- do.call(rbind, lapply(names(cont), function(v) {
+  s <- tapply(t1[, v], t1$Group, function(x) sprintf("%.1f (%.1f)", mean(x, na.rm = TRUE),
+                                                     sd(x, na.rm = TRUE)))
+  data.frame(Characteristic = paste0(cont[[v]], ", mean (SD)"), MRR = s[["MRR"]], NMR = s[["NMR"]],
+             p = wilcox.test(t1[, v] ~ t1$Group, exact = FALSE)$p.value)
+}))
+cat_v <- list("Women, n (%)" = t1$Gender == 2, "Smokers, n (%)" = t1$Smoking == 1)
+tab_cat <- do.call(rbind, lapply(names(cat_v), function(k) {
+  s <- tapply(cat_v[[k]], t1$Group, function(x) sprintf("%d (%.0f)", sum(x, na.rm = TRUE),
+                                                        100 * mean(x, na.rm = TRUE)))
+  data.frame(Characteristic = k, MRR = s[["MRR"]], NMR = s[["NMR"]],
+             p = fisher.test(table(cat_v[[k]], t1$Group))$p.value)
+}))
+site_n <- tapply(t1$Site, t1$Group, function(x) paste(table(x), collapse = " / "))
+
+tab1 <- rbind(
+  data.frame(Characteristic = "Participants, n",
+             MRR = sum(t1$Group == "MRR"), NMR = sum(t1$Group == "NMR"), p = NA),
+  data.frame(Characteristic = "Recruitment localities, n per locality",
+             MRR = site_n[["MRR"]], NMR = site_n[["NMR"]], p = NA),
+  tab_cont[1, ], tab_cat[1, ], tab_cont[2, ], tab_cat[2, ], tab_cont[3, ],
+  data.frame(Characteristic = paste0(colnames(avail), ", n"),
+             MRR = colSums(avail[t1$Group == "MRR", ]), NMR = colSums(avail[t1$Group == "NMR", ]),
+             p = NA))
+rownames(tab1) <- NULL
+write.csv(tab1, file.path(tab_dir, "TableS1_participants.csv"), row.names = FALSE)
+knitr::kable(tab1, digits = 3, row.names = FALSE)
+
+## --- element concentrations by group (Methods) ------------------------------
+el_id <- intersect(rownames(t1), rownames(metal_raw))
+el    <- data.frame(Group = t1[el_id, "Group"], metal_raw[el_id, metals])
+tab2 <- do.call(rbind, lapply(metals, function(m) {
+  x <- el[[m]]; g <- el$Group
+  s <- tapply(x, g, function(z) sprintf("%.3g (%.3g-%.3g)", median(z, na.rm = TRUE),
+                                        quantile(z, 0.25, na.rm = TRUE),
+                                        quantile(z, 0.75, na.rm = TRUE)))
+  q <- tapply(x, g, quantile, probs = c(0.25, 0.5, 0.75), na.rm = TRUE)
+  data.frame(Element = m, n_MRR = sum(!is.na(x[g == "MRR"])), n_NMR = sum(!is.na(x[g == "NMR"])),
+             MRR = s[["MRR"]], NMR = s[["NMR"]],
+             MRR_median = q$MRR[[2]], MRR_q1 = q$MRR[[1]], MRR_q3 = q$MRR[[3]],
+             NMR_median = q$NMR[[2]], NMR_q1 = q$NMR[[1]], NMR_q3 = q$NMR[[3]],
+             ratio_MRR_NMR = median(x[g == "MRR"], na.rm = TRUE) / median(x[g == "NMR"], na.rm = TRUE),
+             pct_at_lowest = 100 * mean(x == min(x, na.rm = TRUE), na.rm = TRUE),
+             p = wilcox.test(x ~ g, exact = FALSE)$p.value)
+}))
+tab2$fdr <- p.adjust(tab2$p, method = "BH")
+write.csv(tab2, file.path(tab_dir, "element_concentrations.csv"), row.names = FALSE)
+knitr::kable(tab2, digits = 3, row.names = FALSE)
+```
+
+## Figure 1: telomere length, DNA damage and transcriptomic age {#figure-1-telomere-length-dna-damage-and-transcriptomic-age}
+
+Telomere length by qPCR, the Olive tail moment of the alkaline comet assay and
+predicted RNA age, each regressed on region of residence, age, smoking, sex and
+BMI. **Supplementary Table S3** gives the coefficients in the units of each
+outcome; in **Figure 1** predicted RNA age is z-standardised, so that its
+coefficients are in SD units and the three panels are comparable.
+
+```{r figure-1, fig.width=6, fig.height=9}
+## --- models in measured units (Supplementary Table S3) ----------------------
+bio_models <- function(d) {
+  out <- do.call(rbind, lapply(names(bio_lab), function(v) {
+    fit <- lm(reformulate(c("Status", covars), v), data = d)
+    co  <- summary(fit)$coefficients
+    ci  <- confint(fit)
+    data.frame(outcome = v, term = rownames(co), estimate = co[, 1], conf.low = ci[, 1],
+               conf.high = ci[, 2], p.value = co[, 4], n = nobs(fit), row.names = NULL)
+  }))
+  out <- out[out$term != "(Intercept)", ]
+  out$term[out$term == "Statusexposed"] <- "Status(MRR)"
+  out
+}
+
+bio_coef <- bio_models(demo_full)
+write.csv(bio_coef, file.path(tab_dir, "TableS3_biomarker_models.csv"), row.names = FALSE)
+knitr::kable(bio_coef, digits = 5, row.names = FALSE)
+
+## --- figure: predicted RNA age in SD units ----------------------------------
+fig_dat <- demo_full
+fig_dat$predicted_RNAAge <- as.numeric(scale(fig_dat$predicted_RNAAge))
+fig_coef <- bio_models(fig_dat)
+
+fig_coef$term  <- factor(fig_coef$term, levels = c("Age", "BMI", "Gender", "Smoking", "Status(MRR)"))
+fig_coef$label <- sprintf("CI: [%.2f, %.2f]\np=%.3g", fig_coef$conf.low, fig_coef$conf.high,
+                          fig_coef$p.value)
+fig_coef$sig   <- ifelse(fig_coef$p.value < 0.05, "bold", "plain")
+
+forest <- lapply(names(bio_lab), function(v) {
+  d <- fig_coef[fig_coef$outcome == v, ]
+  ggplot(d, aes(term, estimate)) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "red") +
+    geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.2) +
+    geom_point() +
+    geom_text(aes(label = label, fontface = sig), vjust = -0.3, hjust = -0.05, size = 2.5) +
+    coord_flip() +
+    labs(title = paste0(bio_lab[[v]], "  (n = ", d$n[1], ")"), x = NULL, y = "Estimate (95% CI)") +
+    theme_bw(10)
+})
+
+fig1 <- gridExtra::arrangeGrob(grobs = forest, ncol = 1)
+ggsave(file.path(fig_dir, "Figure1_biomarker_models.pdf"), fig1, width = 6, height = 9)
+grid::grid.draw(fig1)
+```
+
+## Supplementary Figure S1: unadjusted comparisons {#supplementary-figure-s1-unadjusted-comparisons}
+
+**S1A** mean chronological age and mean predicted RNA age per group; **S1B** the
+Olive tail moment against telomere length, both as z-scores, with a linear fit,
+its 95 % band and Spearman's rank correlation; **S1C** telomere length by qPCR
+and by Q-FISH, as z-scores over the participants measured by each assay, with
+the points of one panel coloured by the other assay's high/low split, so grey
+marks a participant that assay did not measure. The three panels are written
+separately and assembled into one figure.
+
+```{r figure-s1a, fig.width=7, fig.height=3.5}
+age_lab <- c(Age = "Chronological Age", predicted_RNAAge = "Predicted RNA Age")
+
+d1a <- demo_data[complete.cases(demo_data[, names(age_lab)]), ]
+age_long <- data.frame(
+  group   = rep(group_lab[as.character(d1a$Status)], length(age_lab)),
+  measure = rep(names(age_lab), each = nrow(d1a)),
+  value   = c(d1a$Age, d1a$predicted_RNAAge))
+age_long$group   <- factor(age_long$group, levels = c("MRR", "NMR"))
+age_long$measure <- factor(age_long$measure, levels = names(age_lab))
+
+age_mean <- aggregate(value ~ group + measure, data = age_long, FUN = mean)
+
+age_p <- data.frame(measure = factor(names(age_lab), levels = names(age_lab)), p = NA, y = NA)
+for (i in seq_along(age_lab)) {
+  m  <- names(age_lab)[i]
+  dd <- age_long[age_long$measure == m, ]
+  age_p$p[i] <- suppressWarnings(wilcox.test(value ~ group, data = dd, exact = TRUE)$p.value)
+  age_p$y[i] <- max(age_mean$value[age_mean$measure == m]) + 2
+}
+age_p$label <- paste0("p-value=", signif(age_p$p, 2))
+
+p_age <- ggplot(age_mean, aes(x = group, y = value, fill = group)) +
+  geom_col(width = 0.6) +
+  geom_segment(data = age_p, aes(x = 1, xend = 2, y = y, yend = y), inherit.aes = FALSE) +
+  geom_text(data = age_p, aes(x = 1.5, y = y, label = label),
+            vjust = -0.5, size = 3.5, inherit.aes = FALSE) +
+  facet_wrap(~ measure, labeller = as_labeller(age_lab)) +
+  scale_fill_manual(values = col_fill) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(x = NULL, y = "Mean Age") +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "none",
+        strip.text   = element_text(face = "bold.italic"),
+        axis.text.x  = element_text(face = "bold.italic", size = 14),
+        axis.title.y = element_text(face = "bold"),
+        panel.grid.major.x = element_blank())
+p_age
+ggsave(file.path(fig_dir, "FigureS1A_age_bars.pdf"), p_age, width = 7, height = 3.5)
+```
+
+```{r figure-s1b, fig.width=5, fig.height=4}
+d <- demo_data[complete.cases(demo_data[, c("tel.corrected", "comet_OliveMoment")]), ]
+d[, c("tel_z", "comet_z")] <- scale(d[, c("tel.corrected", "comet_OliveMoment")])
+ct <- cor.test(d$tel.corrected, d$comet_OliveMoment, method = "spearman", exact = FALSE)
+
+p_telcom <- ggplot(d, aes(tel_z, comet_z)) +
+  geom_point(size = 1.5) +
+  geom_smooth(method = "lm", formula = y ~ x, colour = "black", fill = "grey40") +
+  annotate("text", x = min(d$tel_z), y = max(d$comet_z), hjust = 0, size = 4, fontface = "italic",
+           label = sprintf("Spearman R = %.2f, p = %s", ct$estimate, signif(ct$p.value, 2))) +
+  labs(x = "Telomere Length (z_scores)", y = "comet_OliveMoment (z_scores)") +
+  theme_minimal(base_size = 14) +
+  theme(axis.title = element_text(face = "bold.italic"))
+p_telcom
+ggsave(file.path(fig_dir, "FigureS1B_telomere_vs_comet.pdf"), p_telcom, width = 5, height = 4)
+```
+
+```{r figure-s1c, fig.width=7, fig.height=4}
+tel_lab <- c(tel.corrected = "Telomere Length", LTL.Average.a.u. = "FISH - LTL.Average.a.u.")
+stopifnot(!anyDuplicated(colnames(demo_full)))
+
+d <- demo_full
+d$Group <- factor(group_lab[as.character(d$Status)], levels = c("NMR", "MRR"))
+d[, names(tel_lab)] <- scale(d[, names(tel_lab)])
+
+## high/low split at the mean of each assay
+d$TelGroup  <- ifelse(d$tel.corrected    > mean(d$tel.corrected,    na.rm = TRUE), "High", "Low")
+d$FishGroup <- ifelse(d$LTL.Average.a.u. > mean(d$LTL.Average.a.u., na.rm = TRUE), "High", "Low")
+
+tel_long <- do.call(rbind, lapply(names(tel_lab), function(v) {
+  x <- d[!is.na(d[[v]]) & !is.na(d$Group), ]
+  data.frame(measure = v, Group = x$Group, value = x[[v]],
+             hilo = if (v == "tel.corrected") x$FishGroup else x$TelGroup)
+}))
+tel_long$measure <- factor(tel_long$measure, levels = names(tel_lab))
+tel_long$hilo    <- factor(tel_long$hilo, levels = c("High", "Low"))
+
+tel_p <- do.call(rbind, lapply(names(tel_lab), function(v) {
+  x <- tel_long[tel_long$measure == v, ]
+  data.frame(measure = v, n = nrow(x),
+             p = suppressWarnings(wilcox.test(value ~ Group, data = x, exact = TRUE)$p.value),
+             y = max(x$value) * 1.02)
+}))
+tel_p$measure <- factor(tel_p$measure, levels = names(tel_lab))
+tel_p$label   <- paste0("p = ", signif(tel_p$p, 2))
+
+pS1_box <- ggplot(tel_long, aes(Group, value)) +
+  geom_boxplot(aes(fill = Group, colour = Group), alpha = 0.9, outlier.shape = NA) +
+  geom_jitter(aes(colour = hilo), width = 0.18, size = 1.6, alpha = 0.85,
+              show.legend = TRUE, na.rm = FALSE) +
+  geom_text(data = tel_p, aes(x = 1.5, y = y, label = label), inherit.aes = FALSE, size = 4) +
+  facet_wrap(~ measure, scales = "free_y", labeller = as_labeller(tel_lab),
+             strip.position = "left") +
+  scale_fill_manual(values = col_fill, name = "Status:") +
+  scale_colour_manual(values = c(col_line, col_hilo), na.value = "grey60",
+                      name = "TelGroup/FishGroup:",
+                      breaks = c("High", "Low"), labels = c("High", "Low")) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 13) +
+  theme(strip.placement = "outside",
+        strip.text.y.left = element_text(angle = 90, face = "bold.italic"),
+        axis.text.x = element_text(face = "italic"),
+        panel.grid.major.x = element_blank())
+pS1_box
+ggsave(file.path(fig_dir, "FigureS1C_telomere_assays.pdf"), pS1_box, width = 7, height = 4)
+
+## group comparison of each assay, and the agreement between them (Results text)
+k_both <- complete.cases(demo_full[, names(tel_lab)])
+ct_ag  <- cor.test(demo_full$tel.corrected[k_both], demo_full$LTL.Average.a.u.[k_both],
+                   method = "spearman", exact = FALSE)
+tel_cmp <- rbind(data.frame(comparison = paste(tel_lab[as.character(tel_p$measure)],
+                                               "MRR vs NMR (Wilcoxon)"),
+                            r = NA, p = tel_p$p, n = tel_p$n),
+                 data.frame(comparison = "qPCR vs Q-FISH telomere length (Spearman)",
+                            r = unname(ct_ag$estimate), p = ct_ag$p.value, n = sum(k_both)))
+write.csv(tel_cmp, file.path(tab_dir, "telomere_assay_comparison.csv"), row.names = FALSE)
+knitr::kable(tel_cmp, digits = 4, row.names = FALSE)
+```
+
+# Pathway signal flow
+
+## Supplementary Table S8: PSF node models {#supplementary-table-s8-psf-node-models}
+
+Each node of the telomere maintenance pathway is modelled with a linear model
+adjusted for age, sex, BMI and smoking. Two kinds of node are taken out before
+the FDR correction: degenerate nodes, whose score is constant across
+participants, so that the coefficient for region of residence is floating-point
+noise; and duplicate nodes, whose score vector is identical to another node's,
+of which one representative is tested and the others listed as its aliases.
+A composite score, the mean of the z-standardised scores of the tested nodes,
+tests the pathway as a whole with a single model.
+
+```{r psf-models}
+d_psf <- cbind(psf_full, coldata_full[rownames(psf_full), c("Status", covars)])
+d_psf$Status <- factor(d_psf$Status, levels = c("unexposed", "exposed"))
+
+psf_fit <- lapply(colnames(psf_full), function(g)
+  lm(reformulate(c("Status", covars), g), data = d_psf))
+names(psf_fit) <- colnames(psf_full)
+
+y_list <- lapply(psf_fit, function(f) model.response(model.frame(f)))
+stopifnot("PSF models differ in row sets" = length(unique(lengths(y_list))) == 1)
+
+degenerate <- names(y_list)[sapply(y_list, sd) < 1e-8]
+cand       <- setdiff(names(y_list), degenerate)
+y_key      <- sapply(y_list[cand], function(y) paste(signif(y, 10), collapse = ","))
+rep_of     <- setNames(cand[match(y_key, y_key)], cand)
+tested     <- cand[!duplicated(y_key)]
+
+psf_models <- do.call(rbind, lapply(tested, function(g) {
+  co <- summary(psf_fit[[g]])$coefficients
+  if (!("Statusexposed" %in% rownames(co))) return(NULL)
+  data.frame(node     = g,
+             aliases  = paste(setdiff(names(rep_of)[rep_of == g], g), collapse = "; "),
+             estimate = co["Statusexposed", "Estimate"],
+             se       = co["Statusexposed", "Std. Error"],
+             t        = co["Statusexposed", "t value"],
+             p        = co["Statusexposed", "Pr(>|t|)"],
+             n        = nobs(psf_fit[[g]]), row.names = NULL)
+}))
+psf_models$fdr <- p.adjust(psf_models$p, method = "BH")
+psf_models     <- psf_models[order(psf_models$p), ]
+
+## the nodes of Supplementary Figure S4 are those with p < 0.05
+stopifnot(setequal(psf_models$node[psf_models$p < 0.05], psf_report))
+
+## --- pathway-level composite ------------------------------------------------
+mf_comp <- model.frame(psf_fit[[tested[1]]])
+mf_comp$PSF_composite <- rowMeans(sapply(y_list[tested], function(y) as.numeric(scale(y))))
+comp_fit <- lm(reformulate(c("Status", covars), "PSF_composite"), data = mf_comp)
+comp_co  <- summary(comp_fit)$coefficients
+psf_composite <- data.frame(node     = "PSF composite (mean z of tested nodes)",
+                            n_nodes  = length(tested),
+                            estimate = comp_co["Statusexposed", "Estimate"],
+                            se       = comp_co["Statusexposed", "Std. Error"],
+                            t        = comp_co["Statusexposed", "t value"],
+                            p        = comp_co["Statusexposed", "Pr(>|t|)"],
+                            n        = nobs(comp_fit))
+
+write.csv(psf_models,    file.path(tab_dir, "TableS8_psf_node_models.csv"), row.names = FALSE)
+write.csv(psf_composite, file.path(tab_dir, "psf_composite_model.csv"),     row.names = FALSE)
+
+cat("PSF nodes:", length(y_list), "| degenerate removed:", length(degenerate),
+    "| duplicates collapsed:", length(cand) - length(tested),
+    "| tested:", nrow(psf_models), "| lowest FDR:", signif(min(psf_models$fdr), 3), "\n")
+knitr::kable(psf_composite, digits = 4, row.names = FALSE)
+knitr::kable(psf_models, digits = 4, row.names = FALSE)
+```
+
+## Supplementary Figure S4: PSF nodes {#supplementary-figure-s4-psf-nodes}
+
+The nodes whose scores differ between regions of residence at nominal p < 0.05,
+with RAD52 in bold as the only one with a higher score in MRR. None of the 89
+tested nodes reaches FDR < 0.05.
+
+```{r figure-s4, fig.width=8, fig.height=7}
+psf_long <- do.call(rbind, lapply(psf_report, function(g)
+  data.frame(gene = g, Group = group_lab[as.character(d_psf$Status)], value = d_psf[, g])))
+psf_long$gene  <- factor(psf_long$gene, levels = psf_report)
+psf_long$Group <- factor(psf_long$Group, levels = c("NMR", "MRR"))
+
+lab <- psf_models[match(psf_report, psf_models$node), ]
+psf_lab <- data.frame(
+  gene  = factor(psf_report, levels = psf_report),
+  label = paste0("p = ", signif(lab$p, 3)),
+  face  = ifelse(lab$node == "RAD52", "bold.italic", "italic"),
+  y     = sapply(psf_report, function(g) max(psf_long$value[psf_long$gene == g])))
+
+p_psf <- ggplot(psf_long, aes(Group, value)) +
+  geom_boxplot(aes(fill = Group), colour = "grey25", alpha = 0.9, outlier.shape = NA) +
+  geom_jitter(width = 0.18, size = 1.3, alpha = 0.45, colour = "black") +
+  geom_text(data = psf_lab, aes(x = 1.5, y = y, label = label, fontface = face),
+            inherit.aes = FALSE, size = 3.2, vjust = -0.2) +
+  facet_wrap(~ gene, scales = "free_y", ncol = 4) +
+  scale_fill_manual(values = col_fill, guide = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.18))) +
+  labs(x = NULL, y = "PSF score") +
+  theme_minimal(base_size = 13) +
+  theme(strip.text = element_text(face = "bold.italic"),
+        axis.text.x = element_text(face = "bold"),
+        panel.grid.major.x = element_blank())
+p_psf
+ggsave(file.path(fig_dir, "FigureS4_psf_nodes.pdf"), p_psf, width = 8, height = 7)
+```
+
+# Element mixtures
+
+## Model input
+
+One table, one row per participant: region of residence, the covariates, the
+eight outcomes and the 19 z-scored element concentrations. Each model then uses
+the participants with that outcome, all 19 elements and the covariates.
+Predicted RNA age enters as a z-score; telomere length, the Olive tail moment
+and the methylation outcomes keep their own units.
+
+```{r mixture-input}
+reg_meth <- read.csv(file.path(proc_dir, "processed_region_meth_data.csv"), row.names = 1)
+psf_data <- read.csv(file.path(proc_dir, "processed_psf_data.csv"), row.names = 1)
+
+demo_data$RNAAge <- as.numeric(scale(demo_data$predicted_RNAAge))
+
+mix_id <- rownames(demo_data)
+mix <- data.frame(demo_data[, c("Status", covars, "tel.corrected", "comet_OliveMoment", "RNAAge")],
+                  metal_z[mix_id, metals],
+                  meth[mix_id, dmc],
+                  RAD52_region = reg_meth[mix_id, dmr],
+                  RAD52        = psf_data[mix_id, "RAD52"])
+rownames(mix) <- mix_id
+stopifnot(all(names(outcomes) %in% colnames(mix)))
+
+mix_n <- data.frame(outcome = unname(outcomes), t(sapply(names(outcomes), function(y) {
+  k <- complete.cases(mix[, c(y, metals, covars)])
+  c(n = sum(k), NMR = sum(k & mix$Status == "unexposed"), MRR = sum(k & mix$Status == "exposed"))
+})))
+
+write.csv(mix,   file.path(srv_dir, "metal_mixture_input.csv"))
+write.csv(mix_n, file.path(tab_dir, "mixture_analysis_sets.csv"), row.names = FALSE)
+knitr::kable(mix_n, row.names = FALSE,
+             caption = "Participants per mixture model")
+```
+
+## The models, on the cluster
+
+WQS with 1000 bootstrap samples and 100 repetitions, and BKMR with 10,000
+iterations, for eight outcomes and three participant sets, run as a batch job:
+`server/metal_mixtures_combined.R` for MRR and NMR together, which are the main
+models, and `server/metal_mixtures_by_group.R` for one region at a time. The
+chunk below is that code, kept here so that the whole analysis can be read in
+one place; it is not run when this document is knitted. `server/README.md`
+describes the upload and the files to copy back.
+
+```{r mixture-models-cluster, eval=FALSE}
+n_cores <- as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", Sys.getenv("SLURM_NTASKS", "32")))
+options(mc.cores = n_cores)
+
+out_dir <- "results"
+dir.create(out_dir, showWarnings = FALSE)
+mix <- read.csv("metal_mixture_input.csv", row.names = 1)
+
+effects <- NULL
+
+for (y in names(outcomes)) {
+
+  d  <- mix[complete.cases(mix[, c(y, metals, covars)]), ]
+  mx <- metals                                   # all 19 elements, none dropped
+  stopifnot("an element is constant in these participants" =
+              all(sapply(d[, mx], function(x) length(unique(x))) > 1))
+  n_grp  <- table(factor(d$Status, levels = c("unexposed", "exposed")))
+  n_info <- data.frame(outcome = y, n = nrow(d), n_NMR = n_grp[[1]], n_MRR = n_grp[[2]],
+                       n_metals = length(mx))
+
+  ## ---- 1. WQS: positive index, q = NULL (z-scores), 1000 bootstraps x 100 repetitions
+  tryCatch({
+    wq <- gwqs(as.formula(paste(y, "~ wqs +", paste(covars, collapse = " + "))),
+               data = d[, c(y, mx, covars)], mix_name = mx, q = NULL, validation = 0,
+               b = 1000, rh = 100, b1_pos = TRUE, family = "gaussian",
+               seed = 2016, plan_strategy = "multicore")
+    w <- wq$final_weights                        # mix_name, Estimate, 2.5%, 97.5%
+    w$threshold <- 1 / length(mx)
+    w$selected  <- w$Estimate > w$threshold
+    write.csv(w, file.path(out_dir, paste0(y, "_WQS.csv")), row.names = FALSE)
+    saveRDS(wq, file.path(out_dir, paste0(y, "_WQS.rds")))
+
+    co <- summary(wq)$coefficients               # mean over the repetitions, "2.5 %", "97.5 %"
+    ci <- grep("%", colnames(co))
+    effects <- rbind(effects, data.frame(n_info, method = "WQS",
+                                         estimate  = co["wqs", 1],
+                                         conf.low  = co["wqs", ci[1]],
+                                         conf.high = co["wqs", ci[2]],
+                                         p = NA, pos.size = NA, neg.size = NA))
+
+    pdf(file.path(out_dir, paste0(y, "_WQS_diagnostics.pdf")))
+    try(print(gwqs_scatterplot(wq)))
+    try(print(gwqs_fitted_vs_resid(wq)))
+    try(print(gwqs_boxplot(wq)))
+    dev.off()
+  }, error = function(e) cat("  WQS FAILED for", y, ":", conditionMessage(e), "\n"))
+
+  ## ---- 2. qgcomp: quartiles, Bayesian ridge
+  ## Exposures are scored here and passed with q = NULL. An element whose quartile
+  ## cut-points all fall on one value (Al, about 90 % at the detection limit) would
+  ## score 0 for everyone, so it is scored detected / at the detection limit instead.
+  qz <- quantize(d[, mx], expnms = mx, q = 4)$data
+  for (m in mx) if (length(unique(qz[[m]])) == 1) qz[[m]] <- as.numeric(d[[m]] > min(d[[m]]))
+  qd <- data.frame(d[, c(y, covars)], qz[, mx])
+  tryCatch({
+    qg <- qgcomp.glm.noboot(as.formula(paste(y, "~", paste(c(mx, covars), collapse = " + "))),
+                            data = qd[, c(y, mx, covars)], expnms = mx,
+                            family = gaussian(), bayes = TRUE, q = NULL)
+    w <- data.frame(metal   = c(names(qg$pos.weights), names(qg$neg.weights)),
+                    weights = c(qg$pos.weights, qg$neg.weights),
+                    way     = rep(c("+", "-"), c(length(qg$pos.weights), length(qg$neg.weights))))
+    w$cutoff      <- ifelse(w$way == "+", 1 / sum(w$way == "+"), 1 / sum(w$way == "-"))
+    w$significant <- w$weights > w$cutoff
+    write.csv(w, file.path(out_dir, paste0(y, "_qgcomp.csv")), row.names = FALSE)
+
+    ci <- tail(matrix(qg$ci.coef, ncol = 2), 1)  # last term = psi1, the mixture effect
+    effects <- rbind(effects, data.frame(n_info, method = "qgcomp",
+                                         estimate  = tail(qg$coef, 1),
+                                         conf.low  = ci[1], conf.high = ci[2],
+                                         p         = c(tail(qg$pval, 1), NA)[1],
+                                         pos.size  = c(qg$pos.size, NA)[1],
+                                         neg.size  = c(qg$neg.size, NA)[1]))
+  }, error = function(e) cat("  qgcomp FAILED for", y, ":", conditionMessage(e), "\n"))
+
+  ## ---- 3. BKMR: outcome split at its median, component-wise variable selection
+  tryCatch({
+    yb <- as.numeric(d[, y] > median(d[, y]))
+    X  <- as.matrix(d[, covars])
+    lc <- findLinearCombos(X)$remove
+    if (!is.null(lc)) X <- X[, -lc, drop = FALSE]
+
+    set.seed(123)
+    bk  <- kmbayes(y = yb, Z = as.matrix(d[, mx]), X = X, iter = 10000,
+                   verbose = FALSE, varsel = TRUE)
+    pip <- ExtractPIPs(bk)                       # variable, PIP
+    pip$threshold <- 0.5                         # median probability model
+    pip$important <- pip$PIP > pip$threshold
+    write.csv(pip, file.path(out_dir, paste0(y, "_PIP.csv")), row.names = FALSE)
+    saveRDS(bk, file.path(out_dir, paste0(y, "_bkmr.rds")))
+  }, error = function(e) cat("  BKMR FAILED for", y, ":", conditionMessage(e), "\n"))
+
+  ## rewritten after every outcome, so a stopped job keeps what has finished
+  rownames(effects) <- NULL
+  write.csv(effects, file.path(out_dir, "mixture_effects.csv"), row.names = FALSE)
+}
+
+writeLines(capture.output(sessionInfo()), file.path(out_dir, "sessionInfo.txt"))
+```
+
+## Supplementary Tables S10-S12: element weights {#supplementary-tables-s10-s12-element-weights}
+
+The cluster output is read back and the selection thresholds applied, per
+outcome and per method: a mean WQS weight over the 100 repetitions above
+1 / number of elements; a one-direction qgcomp weight above the same threshold;
+a BKMR posterior inclusion probability above 0.5, the median probability model,
+which is also the prior inclusion probability of the default prior. An element
+above the threshold in at least two methods is a consensus element. WQS was
+fitted with `validation = 0`, so its index coefficient is descriptive rather
+than a test.
+
+The qgcomp weights are put in one direction without refitting: the cluster
+wrote positive and negative weights, each scaled within its own direction, and
+`pos.size` and `neg.size` in `mixture_effects.csv` are the sums of |beta| per
+direction, so |beta_j| is recovered as weight × the size of its direction and
+rescaled over all elements. The weights then sum to one as the WQS weights do,
+and the direction of the joint effect stays in psi.
+
+```{r mixture-results}
+mix_files <- c(paste0(rep(names(outcomes), each = 3), c("_WQS.csv", "_qgcomp.csv", "_PIP.csv")),
+               "mixture_effects.csv")
+mix_ready <- all(file.exists(file.path(mix_dir, mix_files)))
+grp_ready <- all(sapply(grp_dir, function(p) all(file.exists(file.path(p, mix_files)))))
+stopifnot("cluster results missing in results/mixtures/combined" = mix_ready)
+
+qg_one_dir <- function(qg, eq) {
+  stopifnot("one qgcomp row in mixture_effects per outcome" = nrow(eq) == 1)
+  size <- c(abs(eq$pos.size), abs(eq$neg.size))
+  size[is.na(size)] <- 0                        # a direction with no elements
+  b <- qg$weights * ifelse(qg$way == "+", size[1], size[2])
+  b / sum(b)
+}
+
+## one row per outcome x method x element
+read_weights <- function(dir, eff) {
+  do.call(rbind, lapply(names(outcomes), function(y) {
+    wq <- read.csv(file.path(dir, paste0(y, "_WQS.csv")), check.names = FALSE)
+    qg <- read.csv(file.path(dir, paste0(y, "_qgcomp.csv")))
+    pp <- read.csv(file.path(dir, paste0(y, "_PIP.csv")))
+    eq <- eff[eff$method == "qgcomp" & eff$outcome == y, ]
+    rbind(data.frame(outcome = y, method = "WQS", metal = wq$mix_name, value = wq$Estimate,
+                     low = wq[["2.5%"]], high = wq[["97.5%"]], threshold = 1 / nrow(wq)),
+          data.frame(outcome = y, method = "qgcomp", metal = qg$metal, value = qg_one_dir(qg, eq),
+                     low = NA, high = NA, threshold = 1 / nrow(qg)),
+          data.frame(outcome = y, method = "BKMR", metal = pp$variable, value = pp$PIP,
+                     low = NA, high = NA, threshold = 0.5))
+  }))
+}
+
+## --- MRR and NMR combined (the main models) --------------------------------
+mix_eff <- read.csv(file.path(mix_dir, "mixture_effects.csv"))
+mix_w   <- read_weights(mix_dir, mix_eff)
+mix_w$selected <- mix_w$value > mix_w$threshold
+
+key <- paste(mix_w$outcome, mix_w$method)
+thr_tab <- do.call(rbind, lapply(split(mix_w, factor(key, levels = unique(key))), function(k) {
+  k <- k[order(-k$value), ]
+  data.frame(Outcome = outcomes[[k$outcome[1]]], Method = k$method[1], n_metals = nrow(k),
+             threshold = k$threshold[1], n_selected = sum(k$selected),
+             selected = paste(k$metal[k$selected], collapse = ", "))
+}))
+rownames(thr_tab) <- NULL
+
+n_sel <- aggregate(selected ~ outcome + metal, data = mix_w, FUN = sum)
+cons_tab <- do.call(rbind, lapply(names(outcomes), function(y) {
+  k <- n_sel[n_sel$outcome == y & n_sel$selected >= 2, ]
+  k <- k[order(-k$selected, k$metal), ]
+  data.frame(Outcome = outcomes[[y]],
+             consensus = paste(ifelse(k$selected == 3, paste(k$metal, "(all 3)"), k$metal),
+                               collapse = ", "))
+}))
+
+## --- within each region of residence ---------------------------------------
+if (grp_ready) {
+  mix_w_g <- do.call(rbind, lapply(names(grp_dir), function(g) {
+    eff_g <- read.csv(file.path(grp_dir[[g]], "mixture_effects.csv"))
+    data.frame(group = group_lab[[g]], read_weights(grp_dir[[g]], eff_g))
+  }))
+  mix_w_g$selected <- mix_w_g$value > mix_w_g$threshold
+
+  key <- paste(mix_w_g$group, mix_w_g$outcome, mix_w_g$method)
+  thr_tab_g <- do.call(rbind, lapply(split(mix_w_g, factor(key, levels = unique(key))), function(k) {
+    k <- k[order(-k$value), ]
+    data.frame(Group = k$group[1], Outcome = outcomes[[k$outcome[1]]], Method = k$method[1],
+               n_metals = nrow(k), threshold = k$threshold[1], n_selected = sum(k$selected),
+               selected = paste(k$metal[k$selected], collapse = ", "))
+  }))
+  rownames(thr_tab_g) <- NULL
+
+  n_sel_g <- aggregate(selected ~ group + outcome + metal, data = mix_w_g, FUN = sum)
+  cons_g <- function(g, y) {
+    k <- n_sel_g[n_sel_g$group == g & n_sel_g$outcome == y & n_sel_g$selected >= 2, ]
+    k <- k[order(-k$selected, k$metal), ]
+    paste(ifelse(k$selected == 3, paste(k$metal, "(all 3)"), k$metal), collapse = ", ")
+  }
+  cons_tab_g <- data.frame(Outcome = outcomes,
+                           "MRR + NMR" = cons_tab$consensus[match(outcomes, cons_tab$Outcome)],
+                           MRR = sapply(names(outcomes), function(y) cons_g("MRR", y)),
+                           NMR = sapply(names(outcomes), function(y) cons_g("NMR", y)),
+                           check.names = FALSE, row.names = NULL)
+
+  mix_eff_g <- do.call(rbind, lapply(names(grp_dir), function(g)
+    read.csv(file.path(grp_dir[[g]], "mixture_effects.csv"))))
+  mix_eff_g$group <- group_lab[mix_eff_g$group]
+}
+
+## --- the supplementary weight tables ----------------------------------------
+mix_supp <- function(w, eff) {
+  w$outcome <- as.character(w$outcome)
+  w$metal   <- as.character(w$metal)
+  pick <- function(m, cols, nm) setNames(w[w$method == m, c("outcome", "metal", cols)],
+                                         c("outcome", "metal", nm))
+  tab <- merge(merge(pick("WQS",    c("value", "low", "high", "selected"),
+                          c("wqs", "wqs_low", "wqs_high", "wqs_sel")),
+                     pick("qgcomp", c("value", "selected"), c("qg", "qg_sel")), all = TRUE),
+               pick("BKMR", c("value", "threshold", "selected"), c("pip", "bk_thr", "bk_sel")),
+               all = TRUE)
+  tab$n_methods <- rowSums(tab[, c("wqs_sel", "qg_sel", "bk_sel")], na.rm = TRUE)
+  eq <- eff[eff$method == "qgcomp", ]
+  tab$n <- eq$n[match(tab$outcome, eq$outcome)]
+  tab <- tab[order(match(tab$outcome, names(outcomes)), -tab$n_methods, tab$metal), ]
+  data.frame(Outcome                   = unname(outcomes[tab$outcome]),
+             n                         = tab$n,
+             Element                   = tab$metal,
+             "WQS weight"              = round(tab$wqs, 3),
+             "WQS 2.5%"                = round(tab$wqs_low, 3),
+             "WQS 97.5%"               = round(tab$wqs_high, 3),
+             "WQS above threshold"     = tab$wqs_sel,
+             "qgcomp weight"           = round(tab$qg, 3),
+             "qgcomp above threshold"  = tab$qg_sel,
+             "BKMR PIP"                = round(tab$pip, 3),
+             "BKMR threshold"          = round(tab$bk_thr, 3),
+             "BKMR above threshold"    = tab$bk_sel,
+             "Methods above threshold" = tab$n_methods,
+             Consensus                 = tab$n_methods >= 2,
+             check.names = FALSE, row.names = NULL)
+}
+
+write.csv(mix_supp(mix_w, mix_eff),
+          file.path(tab_dir, "TableS10_mixture_weights_combined.csv"), row.names = FALSE, na = "")
+write.csv(thr_tab,  file.path(tab_dir, "mixture_thresholds_combined.csv"), row.names = FALSE)
+write.csv(cons_tab, file.path(tab_dir, "mixture_consensus_combined.csv"),  row.names = FALSE)
+write.csv(mix_eff,  file.path(tab_dir, "mixture_effects_combined.csv"),    row.names = FALSE)
+
+if (grp_ready) {
+  write.csv(mix_supp(mix_w_g[mix_w_g$group == "NMR", ], mix_eff_g[mix_eff_g$group == "NMR", ]),
+            file.path(tab_dir, "TableS11_mixture_weights_NMR.csv"), row.names = FALSE, na = "")
+  write.csv(mix_supp(mix_w_g[mix_w_g$group == "MRR", ], mix_eff_g[mix_eff_g$group == "MRR", ]),
+            file.path(tab_dir, "TableS12_mixture_weights_MRR.csv"), row.names = FALSE, na = "")
+  write.csv(thr_tab_g,  file.path(tab_dir, "mixture_thresholds_by_group.csv"), row.names = FALSE)
+  write.csv(cons_tab_g, file.path(tab_dir, "mixture_consensus_by_group.csv"),  row.names = FALSE)
+  write.csv(mix_eff_g,  file.path(tab_dir, "mixture_effects_by_group.csv"),    row.names = FALSE)
+}
+
+knitr::kable(mix_eff, digits = 4, row.names = FALSE,
+             caption = "Overall mixture effects: the WQS index coefficient and the qgcomp psi")
+knitr::kable(thr_tab, digits = 3, row.names = FALSE)
+knitr::kable(cons_tab, row.names = FALSE, caption = "Consensus elements")
+```
+
+## Figure panels
+
+The panel builders are shared by Figure 3 and Supplementary Figures S6 and S7,
+so that the combined models and the models within each region are drawn the
+same way. They need ggplot2 3.5.0 or later (`axes = "all"` in `facet_wrap`).
+
+```{r mixture-plot-helpers}
+## order the elements inside each facet by value: largest on top, ties A-Z,
+## missing values at the bottom. The y axis holds metal___outcome keys, which
+## strip_id turns back into element names at drawing time.
+order_within <- function(d, val) {
+  d$y_id <- paste(d$metal, d$outcome, sep = "___")
+  o <- order(d$outcome, val, as.character(d$metal),
+             decreasing = c(FALSE, FALSE, TRUE), method = "radix", na.last = FALSE)
+  d$y_id <- factor(d$y_id, levels = unique(d$y_id[o]))
+  d
+}
+strip_id <- function(x) sub("___.*$", "", x)
+
+theme_mix <- theme_minimal(base_size = 8) +
+  theme(text                = element_text(colour = "black"),
+        plot.title          = element_text(face = "bold", size = 9, margin = margin(b = 2)),
+        plot.title.position = "panel",
+        plot.margin         = margin(1, 4, 1, 0),
+        plot.tag            = element_text(face = "bold", size = 20, hjust = 0, vjust = 1,
+                                           margin = margin(r = -9)),  # overhangs the element names
+        plot.tag.location   = "margin", plot.tag.position = "left",
+        strip.text          = element_text(face = "bold", size = 8.5, colour = "grey10",
+                                           margin = margin(2, 0, 2, 0)),
+        axis.text.x         = element_text(size = 8.5, colour = "black", margin = margin(t = 1.5)),
+        axis.text.y         = element_text(size = 8, colour = "black"),
+        axis.title.x        = element_text(face = "bold.italic", size = 10.5, margin = margin(t = 1.5)),
+        axis.line           = element_line(colour = "grey20", linewidth = 0.4),
+        axis.ticks          = element_line(colour = "grey20", linewidth = 0.3),
+        axis.ticks.length   = unit(2, "pt"),
+        panel.grid.major.y  = element_blank(), panel.grid.minor = element_blank(),
+        panel.spacing.x     = unit(12, "pt"),
+        legend.position     = "none")
+
+## one method, one row of facets; the dashed line is that method's threshold
+mix_row <- function(d, t, outs, fill, tag, title, xlab, x_scale, digits = 3,
+                    ci = FALSE, lab_pt = 8.5) {
+  d <- order_within(d[d$outcome %in% outs, ], d$value[d$outcome %in% outs])
+  d$sel <- factor(ifelse(d$selected, "above", "below"), levels = c("above", "below"))
+  t <- t[t$outcome %in% outs & !is.na(t$threshold), ]
+  p <- ggplot(d, aes(value, y_id)) + geom_col(aes(fill = sel), width = 0.7)
+  if (ci) p <- p + geom_errorbar(aes(xmin = low, xmax = high), width = 0.3, colour = "grey45")
+  p + geom_vline(data = t, aes(xintercept = threshold), linetype = "dashed") +
+    geom_text(data = t, aes(x = threshold, y = -Inf,
+                            label = formatC(threshold, format = "f", digits = digits)),
+              hjust = -0.05, vjust = -0.4, size = lab_pt / .pt, inherit.aes = FALSE) +
+    facet_wrap(~ outcome, nrow = 1, scales = "free_y", axes = "all", axis.labels = "all",
+               labeller = as_labeller(outcomes)) +
+    scale_y_discrete(labels = strip_id, expand = expansion(add = c(1.3, 0.6))) +
+    x_scale +
+    scale_fill_manual(values = c(above = fill, below = "grey80"), drop = FALSE) +
+    labs(tag = tag, title = title, x = xlab, y = NULL) +
+    theme_mix
+}
+
+## the three method rows of one block
+mix_rows <- function(w, thr, outs, fill, tags, lab_pt = 8.5) {
+  m <- function(x, meth) x[x$method == meth, ]
+  ## weight axes: default breaks, every other one when there would be more than five
+  few <- function(l) {
+    b <- scales::extended_breaks()(l); b <- b[b >= l[1] & b <= l[2]]
+    if (length(b) > 5) b[c(TRUE, FALSE)] else b
+  }
+  list(mix_row(m(w, "WQS"), m(thr, "WQS"), outs, fill, tags[1],
+               "WQS weights, positive index (bars: mean, whiskers: 95% interval over 100 repetitions)",
+               "WQS weight", scale_x_continuous(breaks = few), ci = TRUE, lab_pt = lab_pt),
+       mix_row(m(w, "qgcomp"), m(thr, "qgcomp"), outs, fill, tags[2],
+               "qgcomp weights, |beta| of each metal / sum of |beta| over all metals",
+               "qgcomp weight", scale_x_continuous(breaks = few), lab_pt = lab_pt),
+       mix_row(m(w, "BKMR"), m(thr, "BKMR"), outs, fill, tags[3],
+               "BKMR posterior inclusion probabilities", "PIP",
+               scale_x_continuous(limits = c(0, 1), breaks = c(0, 0.5, 1),
+                                  labels = c("0", "0.5", "1")),
+               digits = 2, lab_pt = lab_pt))
+}
+
+## which methods put each element above its threshold
+code <- c(WQS = "W", qgcomp = "Q", BKMR = "B")
+
+theme_sel <- theme_minimal(base_size = 13) +
+  theme(text                 = element_text(colour = "black"),
+        plot.title           = element_text(face = "bold", size = 15, margin = margin(l = 25, b = 3)),
+        plot.subtitle        = element_text(size = 12.5, margin = margin(l = 25, b = 2)),
+        plot.title.position  = "plot",
+        plot.tag             = element_text(face = "bold", size = 20, hjust = 0, vjust = 1),
+        plot.tag.location    = "plot", plot.tag.position = c(0, 0.983),
+        panel.grid           = element_blank(),
+        axis.text.x.top      = element_text(angle = 30, hjust = 0, vjust = 0, face = "bold",
+                                            size = 18, colour = "grey30"),
+        axis.text.y          = element_text(face = "bold", size = 17.5, colour = "grey30"),
+        axis.line.y          = element_line(colour = "grey20", linewidth = 0.4),
+        axis.ticks           = element_line(colour = "grey20", linewidth = 0.3),
+        legend.position      = "bottom",
+        legend.box.spacing   = unit(6, "pt"),
+        legend.title         = element_text(face = "bold.italic", size = 17.5),
+        legend.key.size      = unit(17.7, "pt"),
+        legend.key.spacing.x = unit(5, "pt"),
+        legend.text          = element_text(size = 17.5, margin = margin(l = 6)),
+        plot.margin          = margin(4, 40, 4, 2))
+
+## elements ordered by how often they are selected over the outcomes shown
+sel_plot <- function(w, outs, tag, title, txt_pt = 17.5) {
+  w <- w[w$outcome %in% outs, ]
+  w$outcome <- as.character(w$outcome)
+  w$metal   <- as.character(w$metal)
+  n_sel     <- tapply(w$selected, w$metal, sum, na.rm = TRUE)
+  metal_lev <- rev(names(n_sel)[order(-n_sel, names(n_sel))])
+  sel_grid  <- expand.grid(outcome = outs, metal = metal_lev, stringsAsFactors = FALSE)
+  cell <- paste(w$outcome, w$metal)
+  key  <- paste(sel_grid$outcome, sel_grid$metal)
+  sel_grid$label <- sapply(key, function(k) paste(code[w$method[cell == k & w$selected]], collapse = " "))
+  n <- sapply(key, function(k) sum(w$selected[cell == k], na.rm = TRUE))
+  sel_grid$n_methods <- factor(n, levels = 0:3)
+  sel_grid$all3      <- n == 3
+  sel_grid$face      <- ifelse(n == 3, "bold", "plain")
+  sel_grid$outcome   <- factor(sel_grid$outcome, levels = outs)
+  sel_grid$metal     <- factor(sel_grid$metal, levels = metal_lev)
+  ggplot(sel_grid, aes(outcome, metal)) +
+    geom_tile(aes(fill = n_methods), colour = "white", linewidth = 0.8) +
+    geom_text(aes(label = label, colour = all3, fontface = face), size = txt_pt / .pt) +
+    scale_fill_manual(values = c("0" = "grey97", "1" = "grey85", "2" = "grey62", "3" = "grey35"),
+                      name = "Methods above threshold", drop = FALSE,
+                      guide = guide_legend(override.aes = list(colour = NA))) +
+    scale_colour_manual(values = c("FALSE" = "black", "TRUE" = "white"), guide = "none") +
+    scale_x_discrete(labels = outcomes, position = "top") +
+    labs(tag = tag, title = title, subtitle = "W = WQS, Q = qgcomp, B = BKMR", x = NULL, y = NULL) +
+    theme_sel
+}
+
+## the five non-CpG outcomes; the three CpG outcomes are reported in Table S10
+out_main <- names(outcomes)[!(grepl("^chr", names(outcomes)) | grepl("^chr", outcomes))]
+```
+
+## Figure 3: element mixtures, MRR and NMR combined {#figure-3-element-mixtures-mrr-and-nmr-combined}
+
+**A** WQS weights of the positive index, mean and 2.5th-97.5th percentile over
+the 100 repetitions; **B** qgcomp weights; **C** BKMR posterior inclusion
+probabilities, the outcome split at its median; **D** the methods that put each
+element above its threshold. The dashed line is the method's threshold, 1/19 for
+WQS and qgcomp and 0.5 for BKMR, and coloured bars mark the elements above it.
+
+```{r figure-3, eval = mix_ready, fig.width = 16, fig.height = 9.5}
+mix_w$outcome <- factor(mix_w$outcome, levels = names(outcomes))
+mix_w$metal   <- factor(mix_w$metal, levels = rev(sort(unique(mix_w$metal))))
+thr_w <- unique(mix_w[, c("outcome", "method", "threshold")])
+
+mix_fig <- function(outs, set_lab) {
+  rows <- wrap_plots(mix_rows(mix_w, thr_w, outs, "#b2182b", c("A.", "B.", "C.")), ncol = 1) +
+    plot_annotation(title = paste0("Metal mixture weights, ", set_lab),
+                    theme = theme(plot.title = element_text(face = "bold", size = 10,
+                                                            margin = margin(b = 4)),
+                                  plot.margin = margin(4, 0, 0, 4)))
+  n   <- length(outs)
+  d_w <- max(1.23 + 1.04 * n, 5.4)               # panel D width in inches, tiles ~1.04 in
+  sel <- sel_plot(mix_w, outs, "D.", paste0("Metals above threshold, by method (", set_lab, ")")) +
+    theme(plot.margin = margin(4, 72 * (d_w - 0.68 - 1.04 * n), 4, 2))  # room for rotated labels
+  wrap_plots(wrap_elements(full = rows), wrap_elements(full = sel), nrow = 1,
+             widths = c(0.2 + 1.9 * n, d_w)) &
+    theme(plot.margin = margin(3.5, 0, 0, 0))
+}
+mix_fig_w <- function(outs) 0.2 + 1.9 * length(outs) + max(1.23 + 1.04 * length(outs), 5.4)
+
+p_mix <- mix_fig(out_main, "MRR + NMR")
+p_mix
+ggsave(file.path(fig_dir, "Figure3_mixtures_combined.pdf"), p_mix,
+       width = mix_fig_w(out_main), height = 9.6)
+```
+
+## Supplementary Figures S6 and S7: mixtures within each region {#supplementary-figures-s6-and-s7-mixtures-within-each-region}
+
+The same models fitted separately within each region of residence: **S6** the
+element weights, NMR (A-C) next to MRR (D-F); **S7** the methods that put each
+element above its threshold, NMR (A) and MRR (B). Within a region each model has
+21 to 37 participants for 19 elements and four covariates, so qgcomp rests on
+its Bayesian ridge prior and these results are exploratory next to the combined
+models.
+
+```{r figure-s6-s7, eval = grp_ready, fig.width = 20, fig.height = 10}
+grp_w <- function(g) {
+  w <- mix_w_g[mix_w_g$group == g, ]
+  w$outcome <- factor(w$outcome, levels = names(outcomes))
+  w$metal   <- factor(w$metal, levels = rev(sort(unique(w$metal))))
+  w
+}
+w_nmr <- grp_w("NMR"); thr_nmr <- unique(w_nmr[, c("outcome", "method", "threshold")])
+w_mrr <- grp_w("MRR"); thr_mrr <- unique(w_mrr[, c("outcome", "method", "threshold")])
+grp_fill <- c(NMR = "#8DA0CB", MRR = "#FFCFBB")
+
+## --- Supplementary Figure S6: weights ---------------------------------------
+grp_weights <- function(outs) {
+  nmr <- wrap_plots(mix_rows(w_nmr, thr_nmr, outs, grp_fill[["NMR"]],
+                             c("A.", "B.", "C."), lab_pt = 9.3), ncol = 1)
+  mrr <- wrap_plots(mix_rows(w_mrr, thr_mrr, outs, grp_fill[["MRR"]],
+                             c("D.", "E.", "F."), lab_pt = 9.3), ncol = 1)
+  wrap_plots(nmr, mrr, nrow = 1) +
+    plot_annotation(theme = theme(plot.margin = margin(3, 10, 2, 3))) &
+    theme(plot.tag     = element_text(face = "bold", size = 17, hjust = 0, vjust = 1,
+                                      margin = margin(r = -15)),
+          plot.title   = element_text(face = "bold", size = 8.3, margin = margin(b = 4)),
+          axis.text.y  = element_text(face = "bold", size = 8.3, colour = "black"),
+          axis.text.x  = element_text(face = "bold", size = 9.3, colour = "black"),
+          axis.title.x = element_text(face = "bold.italic", size = 12.8))
+}
+p_grp_w <- grp_weights(out_main)
+p_grp_w
+ggsave(file.path(fig_dir, "FigureS6_mixture_weights_by_group.pdf"), p_grp_w,
+       width = 2 * (0.1 + 1.97 * length(out_main)), height = 9.9)
+
+## --- Supplementary Figure S7: selection grids -------------------------------
+grp_sel <- function(outs) {
+  n   <- length(outs)
+  mar <- margin(4, 72 * (max(1.15 + 1.02 * n, 5) - 0.575 - 1.024 * n), 4, 2)
+  (sel_plot(w_nmr, outs, "A.", "Metals above threshold, by method (NMR)", txt_pt = 17.2) +
+     theme(plot.margin = mar) |
+   sel_plot(w_mrr, outs, "B.", "Metals above threshold, by method (MRR)", txt_pt = 17.2) +
+     theme(plot.margin = mar)) +
+    plot_layout(guides = "collect") +
+    plot_annotation(theme = theme(plot.margin = margin(11, 2, 2, 4))) &
+    theme(legend.position      = "bottom",
+          plot.tag             = element_text(face = "bold", size = 28.5, hjust = 0, vjust = 1),
+          plot.tag.position    = c(0, 1),
+          plot.title           = element_text(face = "bold", size = 14.8,
+                                              margin = margin(l = 32, b = 3)),
+          plot.subtitle        = element_text(size = 13.1, margin = margin(l = 32, b = 4)),
+          axis.text.y          = element_text(face = "bold", size = 17.8, colour = "black"),
+          legend.title         = element_text(face = "bold.italic", size = 22),
+          legend.text          = element_text(size = 17.8, margin = margin(l = 6)),
+          legend.key.size      = unit(28, "pt"),
+          legend.key.spacing.x = unit(18, "pt"))
+}
+p_grp_sel <- grp_sel(out_main)
+p_grp_sel
+ggsave(file.path(fig_dir, "FigureS7_mixture_selection_by_group.pdf"), p_grp_sel,
+       width = 2 * max(1.15 + 1.02 * length(out_main), 5), height = 9.9)
+```
+
+# Sensitivity
+
+## Supplementary Tables S4 and S9: effect sizes {#supplementary-tables-s4-and-s9-effect-sizes}
+
+Observed effect sizes and the smallest effect each model could detect with 80 %
+power at alpha = 0.05. Observed (post hoc) power is deliberately not reported:
+for a fixed design it is a monotone function of the p-value and carries no
+information beyond it, whereas the minimum detectable effect does not depend on
+the estimate. Cohen's d is given for the binary region term only, from its t
+statistic and the actual unbalanced group sizes, d = t × sqrt(1/n1 + 1/n2).
+
+```{r tables-s4-s9}
+lm_effect_table <- function(category, variable, fit) {
+  co     <- summary(fit)$coefficients
+  v      <- df.residual(fit)
+  n      <- nobs(fit)
+  r2     <- summary(fit)$r.squared
+  u_full <- sum(!is.na(coef(fit))) - 1
+  fstat  <- summary(fit)$fstatistic
+  grp_n  <- table(model.frame(fit)$Status)
+  d_fac  <- sqrt(1 / grp_n[[1]] + 1 / grp_n[[2]])
+
+  mde_full <- pwr::pwr.f2.test(u = u_full, v = v, power = 0.80, sig.level = 0.05)$f2
+  mde_one  <- pwr::pwr.f2.test(u = 1,      v = v, power = 0.80, sig.level = 0.05)$f2
+
+  overall <- data.frame(
+    Category = category, Variable = variable, Term = "Overall model",
+    `Test Type` = "F test (all predictors)",
+    `Predictors (u)` = u_full, `Error df (v)` = v, `Sample Size (N)` = n,
+    `Observed R2 / partial R2` = r2,
+    `Observed f2` = r2 / (1 - r2),
+    `Observed d` = NA_real_,
+    `p value` = unname(pf(fstat[1], fstat[2], fstat[3], lower.tail = FALSE)),
+    `Detectable f2 (80% power)` = mde_full,
+    `Detectable partial R2 (80% power)` = mde_full / (1 + mde_full),
+    `Detectable d (80% power)` = NA_real_,
+    check.names = FALSE, row.names = NULL)
+
+  terms <- rownames(co)[rownames(co) != "(Intercept)"]
+  per_term <- do.call(rbind, lapply(terms, function(term) {
+    t_val     <- co[term, "t value"]
+    is_status <- grepl("^Status", term)
+    data.frame(
+      Category = category, Variable = variable,
+      Term = sub("^Status.*", "Status", term),
+      `Test Type` = "Partial F test (single term)",
+      `Predictors (u)` = 1, `Error df (v)` = v, `Sample Size (N)` = n,
+      `Observed R2 / partial R2` = t_val^2 / (t_val^2 + v),
+      `Observed f2` = t_val^2 / v,
+      `Observed d` = if (is_status) abs(t_val) * d_fac else NA_real_,
+      `p value` = co[term, "Pr(>|t|)"],
+      `Detectable f2 (80% power)` = mde_one,
+      `Detectable partial R2 (80% power)` = mde_one / (1 + mde_one),
+      `Detectable d (80% power)` = if (is_status) sqrt(mde_one * v) * d_fac else NA_real_,
+      check.names = FALSE, row.names = NULL)
+  }))
+
+  rbind(overall, per_term)
+}
+
+## Table S4: the three biomarker models of Figure 1
+bio_eff <- do.call(rbind, lapply(names(bio_lab), function(v) {
+  fit <- lm(reformulate(c("Status", covars), v), data = demo_full)
+  lm_effect_table("Biomarkers", bio_lab[[v]], fit)
+}))
+write.csv(bio_eff[, -1], file.path(tab_dir, "TableS4_effect_sizes_biomarkers.csv"),
+          row.names = FALSE)
+
+## Table S9: the 11 PSF nodes of Supplementary Figure S4
+psf_eff <- do.call(rbind, lapply(psf_report, function(g)
+  lm_effect_table("PSF_nodes", g, psf_fit[[g]])))
+write.csv(psf_eff, file.path(tab_dir, "TableS9_effect_sizes_psf_nodes.csv"), row.names = FALSE)
+
+knitr::kable(bio_eff[, -1], digits = 3, row.names = FALSE)
+knitr::kable(psf_eff, digits = 3, row.names = FALSE)
+```
+
+## Rank correlations described in the Methods
+
+Each methylation target (the three CpGs and the RAD52 region) and the RAD52 PSF
+node score against telomere length and the Olive tail moment, overall and
+within each region of residence; and the three RAD52 measures against each
+other, nine tests. Spearman's rho throughout, on the uncapped methylation
+values, with Benjamini-Hochberg correction within each set and the smallest
+|rho| the design could detect with 80 % power at alpha = 0.05 (Fisher z with the
+variance inflation 1.06/(n-3) appropriate to rank correlations).
+
+These results are not shown in a figure or a numbered table of the manuscript;
+the analysis is kept because the Methods describe it.
+
+```{r methods-correlations}
+cor_lab <- c(tel.corrected = "Telomere Length", comet_OliveMoment = "comet_OliveMoment")
+
+cd <- merge(meth[, dmc], demo_data[, c("Status", names(cor_lab))],
+            by = "row.names", all.y = TRUE)
+rownames(cd) <- cd$Row.names; cd$Row.names <- NULL
+cd$RAD52_region <- reg_meth[rownames(cd), dmr]
+cd$RAD52        <- psf_data[rownames(cd), "RAD52"]
+cd <- cd[!is.na(cd$Status), ]
+cd$Group <- factor(group_lab[as.character(cd$Status)], levels = c("NMR", "MRR"))
+
+cor_tab <- do.call(rbind, lapply(c(meth_targets, "RAD52"), function(y)
+  do.call(rbind, lapply(names(cor_lab), function(x) {
+    f <- function(z) {
+      ct <- suppressWarnings(cor.test(z[[x]], z[[y]], method = "spearman", exact = FALSE))
+      c(r = unname(ct$estimate), p = ct$p.value, n = sum(complete.cases(z[, c(x, y)])))
+    }
+    rbind(data.frame(target = y, biomarker = x, stratum = "Overall", t(f(cd))),
+          data.frame(target = y, biomarker = x, stratum = "NMR", t(f(cd[cd$Group == "NMR", ]))),
+          data.frame(target = y, biomarker = x, stratum = "MRR", t(f(cd[cd$Group == "MRR", ]))))
+  }))))
+cor_tab$`Detectable |r| (80% power)` <-
+  tanh((qnorm(0.975) + qnorm(0.80)) * sqrt(1.06 / (cor_tab$n - 3)))
+cor_tab$fdr <- p.adjust(cor_tab$p, method = "BH")
+write.csv(cor_tab, file.path(tab_dir, "methylation_biomarker_correlations.csv"), row.names = FALSE)
+
+rad52_pairs <- rbind(c("chr12_949953", "RAD52"), c("RAD52_region", "RAD52"),
+                     c("chr12_949953", "RAD52_region"))
+rad52_cor <- do.call(rbind, lapply(seq_len(nrow(rad52_pairs)), function(i) {
+  x <- rad52_pairs[i, 1]; y <- rad52_pairs[i, 2]
+  do.call(rbind, lapply(c("Overall", "NMR", "MRR"), function(s) {
+    z  <- if (s == "Overall") cd else cd[cd$Group == s, ]
+    ct <- suppressWarnings(cor.test(z[[x]], z[[y]], method = "spearman", exact = FALSE))
+    data.frame(x = x, y = y, stratum = s, r = unname(ct$estimate), p = ct$p.value,
+               n = sum(complete.cases(z[, c(x, y)])))
+  }))
+}))
+rad52_cor$fdr <- p.adjust(rad52_cor$p, method = "BH")
+write.csv(rad52_cor, file.path(tab_dir, "rad52_measures_correlations.csv"), row.names = FALSE)
+
+knitr::kable(cor_tab, digits = 3, row.names = FALSE)
+knitr::kable(rad52_cor, digits = 3, row.names = FALSE)
+```
+
+# Session info
+
+```{r session}
+writeLines(capture.output(sessionInfo()), file.path("results", "sessionInfo.txt"))
+sessionInfo()
+```
